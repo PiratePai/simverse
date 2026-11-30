@@ -55,6 +55,14 @@ def _sha256(obj, key, field):
     return value
 
 
+def raw_file_sha256(path: Path):
+    content = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            content.update(chunk)
+    return "sha256:" + content.hexdigest()
+
+
 def _provenance(manifest, directory: Path):
     _text(manifest, "run_id", "manifest")
     kind = manifest.get("source_kind")
@@ -81,11 +89,7 @@ def _provenance(manifest, directory: Path):
         path = (directory / reference).resolve()
         if reference.is_absolute() or not path.is_relative_to(directory) or not path.is_file():
             raise ValueError(f"manifest.raw_files 缺少目录内的原始文件 {name}")
-        content = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(128 * 1024), b""):
-                content.update(chunk)
-        if "sha256:" + content.hexdigest() != expected:
+        if raw_file_sha256(path) != expected:
             raise ValueError(f"manifest.raw_files 的 SHA256 不匹配：{name}")
 
 

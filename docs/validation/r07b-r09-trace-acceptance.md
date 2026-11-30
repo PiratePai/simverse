@@ -92,11 +92,29 @@ CPU 回退原始记录位于 `server.json` 的 `scheduler_observations`，按请
 
 `trace-summary` 输出 `stage_reconciliation`。请求级覆盖率按适用请求计算，prefill 至少有一个输出 token，decode 至少有两个。投机 CUDA 阶段按 rank 与轮计数，CPU 回退按 scheduler 记录计数。预期数未知或明确为零时，比例留空。各 rank 的本地 CUDA busy 时间和慢 rank 仍在 `runtime_observations` 查看。
 
-重放可在 `server.json` 提供 `stage_attribution` 与 `stage_spans`，批引用通过可选的 `stage_batches` 声明。已归一化到本次服务端窗口坐标的资源 span 使用窗口时钟。仍在设备或 stream 本地域的 span 声明独立 `clock_id`。`trace-summary` 按时钟、rank 与资源归约，并将对齐后的区间裁剪到 `[start,end)` 后取并集。请求级 `request_wall` 区间单列，CUDA 的主机入队时间也不计入资源并集。阶段、资源 span 或时钟对齐任一缺项时，保存可核实的区间和原因，`unattributed_ns` 保持 `null`。当前采集的 CUDA 事件只提供各 stream 的相对时间，整窗资源残差还需要同钟资源记录。
+重放可在 `server.json` 提供 `stage_attribution` 与 `stage_spans`，批引用通过可选的 `stage_batches` 声明。已归一化到本次服务端窗口坐标的资源 span 使用窗口时钟。仍在设备或 stream 本地域的 span 声明独立 `clock_id`。`trace-summary` 按时钟、rank 与资源归约，并将对齐后的区间裁剪到 `[start,end)` 后取并集。请求级 `request_wall` 区间单列，CUDA 的主机入队时间也不计入资源并集。阶段、资源 span 或时钟对齐任一缺项时，保存可核实的区间和原因，`unattributed_ns` 保持 `null`。
 
 `comparison.json` 将 DFlash 和 MTP 分别与 baseline 对账。`service_metrics_comparable` 核对来源、运行身份、窗口与服务时钟、计划与逐请求配对的到达偏差、输出及停止原因，以及成功请求样本。通过后报告相对 baseline 的吞吐、TTFT 与 goodput 差值。`eligible` 还要求阶段和逐轮输出证据完整、各 rank 的 allocator 和整卡用量及预算可用，并且两路 `unattributed_ns` 都不超过计划登记的 `max_unattributed_ns`。`hardware_eligible` 另要求两路均为硬件采集，且有达到前置显存门槛的记录。合成样本用于验收对账逻辑。真实运行可在实采前登记 `max_unattributed_ns`，缺少门槛时保留各指标与未通过原因。
 
 重放目录缺少某一路的 `server.json` 时，`comparison.json` 在 `missing_modes` 登记缺项，已有方法仍生成摘要。受影响的配对保留未通过原因，另一组配对按已有证据判定。
+
+### Nsight Systems 同钟对账
+
+在满足实采条件的 Linux 主机上，安装可从命令行运行的 Nsight Systems。用同一份计划依次采集三种方法。每个方法目录保存 `profile.nsys-rep`、供重放的 `profile.sqlite` 和 `server.json`。后者记录采集命令、profiler 版本、时钟锚点和各 rank 的预期阶段。重放只需 Python，可从保留原始记录的目录重新生成摘要。
+
+```bash
+python -m simverse.cli collect-service-trace plan.json profiled --nsys
+python -m simverse.cli collect-service-trace plan.json replayed --replay profiled
+python -m simverse.cli trace-summary replayed/baseline/trace.json
+```
+
+worker 用 NVTX 范围标记 rank、批次和阶段。固定提交的 vLLM 在 eager forward 和 CUDA Graph 回放前提供逐请求预填充标志。包含待校验候选的批次标为 `verify`，其余批次按原生标志归为 `prefill`、`decode` 或 `mixed_forward`。混合批次保留一个资源区间。投机方法还登记 draft、拒绝采样和 recovery。CPU scheduler 回退使用 engine-core 原始单调时钟记录。[vLLM GPUModelRunner 固定源码](https://github.com/vllm-project/vllm/blob/11aa1369e297f67bc4dc26e119d10830f39956c6/vllm/v1/worker/gpu/model_runner.py)
+
+导入器读取 SQLite 的 `NVTX_EVENTS`、CUDA runtime/driver API 和 kernel、memcpy、memset 活动表。在发起调用的线程上定位完整包含该调用的阶段范围，再用进程身份和 `correlationId` 匹配 GPU 活动。写入资源 span 的是 GPU 实际执行的起止时间，可能晚于 NVTX 范围结束。每个区间保留可回查的原始行，`trace.json` 登记 SQLite 的 SHA256。关联口径核对了 NVIDIA 的 Nsight Systems 2026.6 分析指南（SQLite schema 3.31.4）和官方示例 SQL。离线验收使用按该格式构造的样本。[NVIDIA SQLite 格式与关联示例](https://docs.nvidia.com/nsight-systems/AnalysisGuide/) · [NVIDIA CLI 与 CUDA Graph 采集](https://docs.nvidia.com/nsight-systems/UserGuide/)
+
+服务进程在观测前后各发出一个带本次采集 ID 的 NVTX 点标记，并在每次调用前后读取主机单调时钟。两组记录共同限定报告时钟到服务窗口的偏移。`manifest.nsys_import.clock` 记录锚点、偏移估计和纳秒误差界。缺少可用锚点时，GPU 区间仍可按报告时钟归约。阶段清单、NVTX 标记或对应 GPU 活动缺失时，可在 `manifest.nsys_import` 和 `stage_reconciliation.attribution` 查看原因，整窗残差保持未知。
+
+复验命令为 `python -m pytest -q tests/test_service_trace.py -k nsys`。三路合成样本中，GPU 在发起调用后异步执行。对齐后裁剪到 40 ms 观测窗，区间并集为 25 ms，未归属时长为 15 ms，完成请求吞吐为 100 token/s。真实部署的阶段残差和 profiler 开销仍须在匹配硬件上复验。
 
 ### 实采计划示例
 
