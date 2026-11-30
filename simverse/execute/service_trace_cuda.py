@@ -9,8 +9,13 @@ from .service_trace_nvml import _DeviceMemorySampler
 
 
 class _RankCapture:
-    def __init__(self, worker, cuda, speculative, now=time.monotonic_ns, *, nvml=None):
+    def __init__(self, worker, cuda, speculative, now=time.monotonic_ns, *, nvml=None, capture_id=None):
         self.cuda = cuda
+        self.speculative = speculative
+        self.capture_id = capture_id
+        self.nsys_stages = []
+        self.forward_stage = None
+        self.forward_open = False
         self.rank = worker.rank
         self.device = worker.device
         self.requested_memory_bytes = getattr(worker, "requested_memory", None)
@@ -30,7 +35,7 @@ class _RankCapture:
             cuda.reset_peak_memory_stats(self.device)
             self.start_bytes = self._memory_bytes()
 
-        if speculative:
+        if speculative or capture_id:
             self._instrument(worker.model_runner)
         uuid = str(getattr(cuda.get_device_properties(self.device), "uuid", "") or "") if nvml else ""
         self.device_memory = _DeviceMemorySampler(nvml, uuid, now)
@@ -51,17 +56,26 @@ class _RankCapture:
             (runner, "sample_tokens", self._sample),
             (getattr(runner, "kv_connector", None), "pre_forward", self._verify_start),
             (getattr(runner, "kv_connector", None), "finish_forward", self._verify_end),
-            (getattr(runner, "speculator", None), "propose", self._draft),
-            (runner, "postprocess_sampled", self._recover),
         )
+        if self.speculative:
+            hooks += ((getattr(runner, "speculator", None), "propose", self._draft),
+                      (runner, "postprocess_sampled", self._recover))
         missing = [name for obj, name, _ in hooks if not callable(getattr(obj, name, None))]
         if missing:
             self.phase_reason = "缺少 vLLM 轮内采集挂点：" + ", ".join(missing)
             return
         for obj, name, wrap in hooks:
             self._patch(obj, name, wrap)
-        if callable(getattr(runner, "rejection_sampler", None)):
+        if self.speculative and callable(getattr(runner, "rejection_sampler", None)):
             self._patch(runner, "rejection_sampler", self._rejection_sampling)
+
+    def _expect(self, phase):
+        row = {"step": self.step["step"], "stage": phase, "request_ids": self.step["batch_request_ids"]}
+        self.nsys_stages.append(row)
+        return row
+
+    def _push_range(self, phase):
+        self.cuda.nvtx.range_push(f"simverse:{self.capture_id}:{self.rank}:{self.step['step']}:{phase}")
 
     def _execute(self, original):
         def execute(scheduler_output, intermediate_tensors=None, dummy_run=False, *args, **kwargs):
@@ -76,11 +90,26 @@ class _RankCapture:
                 "phases": {},
             }
             self.steps.append(step)
-            output = original(scheduler_output, intermediate_tensors, dummy_run, *args, **kwargs)
+            if self.capture_id:
+                self.forward_stage = self._expect("verify" if step["verify_request_ids"] else "unclassified_forward")
+                if step["verify_request_ids"]:
+                    self._expect("rejection_sampling")
+                    self._expect("recovery")
+            try:
+                output = original(scheduler_output, intermediate_tensors, dummy_run, *args, **kwargs)
+            finally:
+                if self.forward_open:
+                    # The native finish hook was skipped. Discard this partial range's ownership.
+                    self.cuda.nvtx.range_pop()
+                    self.forward_open = False
+                    self.forward_stage["stage"] = "incomplete_forward"
+                self.forward_stage = None
             # This is the resolved count after skip_drafts, not the configured K.
-            state = self.runner.execute_model_state
+            state = self.runner.execute_model_state if self.speculative else None
             if state is not None:
                 step["draft_tokens_to_schedule"] = state.num_spec_tokens_to_schedule
+                if self.capture_id and step["draft_tokens_to_schedule"]:
+                    self._expect("draft")
             return output
 
         return execute
@@ -113,12 +142,36 @@ class _RankCapture:
         def start(*args, **kwargs):
             if self.step and self.step["verify_request_ids"]:
                 self.verification = self._begin_span()
+            if self.forward_stage is not None:
+                phase = self.forward_stage["stage"]
+                if phase == "unclassified_forward":
+                    # vLLM supplies the native per-request prefill flags to both
+                    # eager execution and graph replay before the target forward.
+                    batch = args[1] if len(args) > 1 else kwargs.get("input_batch")
+                    flags = getattr(batch, "is_prefilling_np", None)
+                    batch_ids = getattr(batch, "req_ids", None)
+                    members = self.forward_stage["request_ids"]
+                    if (flags is not None and len(flags) == len(members)
+                            and batch_ids is not None and sorted(batch_ids) == members):
+                        if all(flags):
+                            phase = "prefill"
+                        elif any(flags):
+                            phase = "mixed_forward"
+                        else:
+                            phase = "decode"
+                        self.forward_stage["stage"] = phase
+                if phase != "unclassified_forward":
+                    self._push_range(phase)
+                    self.forward_open = True
             return original(*args, **kwargs)
 
         return start
 
     def _verify_end(self, original):
         def end(*args, **kwargs):
+            if self.forward_open:
+                self.cuda.nvtx.range_pop()
+                self.forward_open = False
             if self.verification is not None:
                 self._end_span("verify", self.verification)
                 self.verification = None
@@ -128,7 +181,13 @@ class _RankCapture:
 
     def _record(self, phase, original, args, kwargs):
         start = self._begin_span()
-        result = original(*args, **kwargs)
+        if self.capture_id:
+            self._push_range(phase)
+        try:
+            result = original(*args, **kwargs)
+        finally:
+            if self.capture_id:
+                self.cuda.nvtx.range_pop()
         self._end_span(phase, start)
         return result
 
@@ -184,7 +243,9 @@ class _RankCapture:
                     "requested_memory_bytes": self.requested_memory_bytes,
                     "kv_cache_budget_bytes": self.kv_cache_budget_bytes,
                     "window": {"start_ns": self.start_ns, "end_ns": end_ns}, "memory": memory,
-                    "device_memory": device_memory, "steps": self.steps, "phase_reason": self.phase_reason}
+                    "device_memory": device_memory, "steps": self.steps if self.speculative else [],
+                    "phase_reason": self.phase_reason,
+                    **({"nsys_stages": self.nsys_stages} if self.capture_id and self.phase_reason is None else {})}
         finally:
             for obj, name, original in reversed(self.patches):
                 setattr(obj, name, original)
@@ -193,7 +254,7 @@ class _RankCapture:
 class ServiceTraceWorkerExtension:
     """Loaded by vLLM worker_extension_cls on all local TP ranks."""
 
-    def simverse_begin_trace(self, speculative):
+    def simverse_begin_trace(self, speculative, capture_id=None):
         from torch import cuda
         from vllm.utils.import_utils import import_pynvml
 
@@ -201,7 +262,7 @@ class ServiceTraceWorkerExtension:
             nvml = import_pynvml()
         except ImportError:
             nvml = None
-        self._simverse_capture = _RankCapture(self, cuda, speculative, nvml=nvml)
+        self._simverse_capture = _RankCapture(self, cuda, speculative, nvml=nvml, capture_id=capture_id)
 
     def simverse_end_trace(self):
         try:

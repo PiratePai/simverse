@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import aclosing, contextmanager
 from math import isfinite
 from pathlib import Path
@@ -152,16 +153,30 @@ def _backend_request_ids(processor):
         processor.add_request = original
 
 
-async def capture_service_window(engine, params, plan, speculative):
+def _clock_anchor(nsys, name):
+    from torch.cuda import nvtx
+
+    label = f"simverse:{nsys['capture_id']}:anchor:{name}"
+    before = time.monotonic_ns()
+    nvtx.mark(label)
+    after = time.monotonic_ns()
+    nsys["anchors"][name] = {"before_ns": before, "after_ns": after}
+
+
+async def capture_service_window(engine, params, plan, speculative, nsys=None):
     # Pause waits for the core's scheduler and outstanding batches, including on DP=1.
     await asyncio.wait_for(engine.pause_generation(mode="wait", clear_cache=False), timeout=60)
-    await engine.collective_rpc("simverse_begin_trace", timeout=60, args=(speculative,))
+    worker_args = (speculative,)
+    if nsys is not None:
+        _clock_anchor(nsys, "begin")
+        worker_args += (nsys["capture_id"],)
+    await engine.collective_rpc("simverse_begin_trace", timeout=60, args=worker_args)
     if speculative:
         await asyncio.wait_for(engine.engine_core.call_utility_async("simverse_scheduler_trace", True), timeout=60)
     await engine.resume_generation()
     # Let the first scheduled tasks arm their timers before the capture origin.
     origin = time.monotonic_ns() + 100_000_000
-    if speculative:
+    if speculative or nsys is not None:
         with _backend_request_ids(engine.output_processor) as backend_ids:
             rows = await capture_requests(engine, params, plan, origin)
         for row in rows:
@@ -175,10 +190,16 @@ async def capture_service_window(engine, params, plan, speculative):
             engine.engine_core.call_utility_async("simverse_scheduler_trace", False), timeout=60,
         )
     ranks = await engine.collective_rpc("simverse_end_trace", timeout=60)
+    if nsys is not None:
+        # Short workloads may drain before the predeclared observation window closes.
+        deadline = origin + plan["window"]["end_ns"]
+        while (remaining := deadline - time.monotonic_ns()) > 0:
+            await asyncio.sleep(remaining / NS_PER_S)
+        _clock_anchor(nsys, "end")
     return origin, rows, ranks, scheduler
 
 
-async def _run(plan, plan_raw, method, command):
+async def _run(plan, plan_raw, method, command, *, profile=False):
     runtime, free_bytes = _preflight(plan)
     from vllm import SamplingParams
     from vllm.engine.arg_utils import AsyncEngineArgs
@@ -212,14 +233,17 @@ async def _run(plan, plan_raw, method, command):
             [warmup] = await capture_requests(engine, params, warmup_plan, time.monotonic_ns())
             if warmup["status"] != "completed":
                 raise ValueError(f"预热失败：{warmup['end_reason']}")
-        origin, rows, rank_observations, scheduler = await capture_service_window(engine, params, plan, spec is not None)
+        nsys = {"capture_id": uuid.uuid4().hex, "anchors": {}} if profile else None
+        origin, rows, rank_observations, scheduler = await capture_service_window(
+            engine, params, plan, spec is not None, nsys,
+        )
     finally:
         engine.shutdown()
     return {"method": method, "plan_sha256": _sha(plan_raw), "source_kind": "captured",
             "runtime": runtime, "clock_id": SERVER_CLOCK_ID, "clock_origin_ns": origin,
             "preflight_free_bytes": free_bytes, "warmup_runs": warmup_runs, "command": command,
             "speculative_config": spec, "requests": rows, "rank_observations": rank_observations,
-            "scheduler_observations": scheduler}
+            "scheduler_observations": scheduler, **({"nsys": nsys} if profile else {})}
 
 
 def main():
@@ -227,10 +251,11 @@ def main():
     parser.add_argument("plan", type=Path)
     parser.add_argument("method", choices=METHODS)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--nsys", action="store_true", help="记录 Nsight Systems 阶段标记与服务端时钟锚点")
     args = parser.parse_args()
     plan, raw = read_plan(args.plan)
     command = shlex.join([sys.executable, "-m", __spec__.name, *sys.argv[1:]])
-    _save(args.output, asyncio.run(_run(plan, raw, args.method, command)))
+    _save(args.output, asyncio.run(_run(plan, raw, args.method, command, profile=args.nsys)))
 
 
 if __name__ == "__main__":

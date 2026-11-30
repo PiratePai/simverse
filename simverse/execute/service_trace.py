@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
 from ..contracts import digest
-from .request_trace import METHODS, _finite_float, _unique_object, summarize_request_trace
+from .request_trace import METHODS, _finite_float, _unique_object, raw_file_sha256, summarize_request_trace
 from .service_comparison import compare_modes, comparison_metrics, memory_coverage
 from .trace_fields import _integer, _list, _object, _text, _tokens
 
@@ -123,7 +124,33 @@ def speculative_config(method, plan):
     raise ValueError("不支持的采集方法")
 
 
-def _package_mode(plan, plan_raw, mode, directory, server_raw):
+def _stage_evidence(capture, source_dir, directory, manifest, window):
+    profile = source_dir / "profile.sqlite"
+    has_profile = profile.is_file()
+    if "nsys" not in capture and not has_profile:
+        return capture
+    if any(key in capture for key in ("stage_attribution", "stage_spans", "stage_batches")):
+        raise ValueError("同一次采集同时提供了 Nsight 和预归约的阶段资源记录")
+    if has_profile:
+        if source_dir != directory:
+            shutil.copyfile(profile, directory / profile.name)
+        profile = directory / profile.name
+        manifest["raw_files"][profile.name] = raw_file_sha256(profile)
+    if has_profile and capture.get("nsys") is not None:
+        from .service_trace_nsys import import_nsys_stages
+
+        recorded = _object(capture["nsys"], "server.nsys").get("sqlite_sha256")
+        if recorded is not None and recorded != manifest["raw_files"][profile.name]:
+            raise ValueError("profile.sqlite 与原始服务记录的 SHA256 不匹配")
+        evidence = import_nsys_stages(profile, capture, tp=manifest["tp"], window=window)
+    else:
+        reason = "缺少 profile.sqlite" if not has_profile else "缺少服务端 Nsight 采集身份与时钟锚点"
+        evidence = {"stage_attribution": {}, "nsys_import": {"reason": reason}}
+    manifest["nsys_import"] = evidence["nsys_import"]
+    return evidence
+
+
+def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir):
     capture = _object(_json(server_raw), "server")
     if capture.get("method") != mode or capture.get("plan_sha256") != _sha(plan_raw):
         raise ValueError(f"{mode} 的原始记录与计划或方法不匹配")
@@ -223,11 +250,12 @@ def _package_mode(plan, plan_raw, mode, directory, server_raw):
                                  "ranks": capture.get("rank_observations", []),
                                  "scheduler": capture.get("scheduler_observations")},
     }
-    if "stage_attribution" in capture:
-        trace["stage_attribution"] = _object(capture["stage_attribution"], "server.stage_attribution")
-        spans.extend(_list(capture.get("stage_spans", []), "server.stage_spans"))
-        trace["batches"] = _object(capture.get("stage_batches", {}), "server.stage_batches")
-    elif "stage_spans" in capture or "stage_batches" in capture:
+    evidence = _stage_evidence(capture, source_dir, directory, trace["manifest"], plan["window"])
+    if "stage_attribution" in evidence:
+        trace["stage_attribution"] = _object(evidence["stage_attribution"], "server.stage_attribution")
+        spans.extend(_list(evidence.get("stage_spans", []), "server.stage_spans"))
+        trace["batches"] = _object(evidence.get("stage_batches", {}), "server.stage_batches")
+    elif "stage_spans" in evidence or "stage_batches" in evidence:
         raise ValueError("server.stage_spans 和 stage_batches 须同时登记 stage_attribution")
     (directory / "server.json").write_bytes(server_raw)
     (directory / "plan.json").write_bytes(plan_raw)
@@ -256,10 +284,45 @@ def _package_mode(plan, plan_raw, mode, directory, server_raw):
     }, outputs
 
 
-def collect_service_traces(plan_path: Path, output: Path, replay: Path | None = None):
+def _capture_mode(plan_path, method, directory, nsys_version):
+    spool = directory / "captured.json"
+    log_path = directory / "backend.log"
+    command = [sys.executable, "-m", "simverse.execute.service_trace_vllm", str(plan_path), method, str(spool)]
+    commands = [command]
+    if nsys_version:
+        options = ["--trace=cuda,nvtx", "--cuda-graph-trace=node", "--sample=none", "--cpuctxsw=none"]
+        profile = directory / "profile"
+        commands = [
+            ["nsys", "profile", *options, "-o", str(profile), *command, "--nsys"],
+            ["nsys", "export", "--type=sqlite", "-o", str(profile.with_suffix(".sqlite")),
+             str(profile.with_suffix(".nsys-rep"))],
+        ]
+    with log_path.open("wb") as log:
+        for args in commands:
+            result = subprocess.run(args, stdout=log, stderr=subprocess.STDOUT)
+            if result.returncode:
+                raise ValueError(f"{method} 的 {args[0]} 退出码 {result.returncode}，详见 {log_path}")
+    if nsys_version:
+        capture = _json(spool.read_bytes())
+        capture["runtime"]["nsys"] = {"version": nsys_version, "options": options}
+        capture["nsys"]["commands"] = commands
+        capture["nsys"]["sqlite_sha256"] = raw_file_sha256(directory / "profile.sqlite")
+        _save(spool, capture)
+    return spool
+
+
+def collect_service_traces(plan_path: Path, output: Path, replay: Path | None = None, *, nsys=False):
     plan, raw = read_plan(plan_path)
+    if nsys and replay is not None:
+        raise ValueError("--nsys 用于实采，离线重放使用 --replay")
     if replay is not None and not replay.is_dir():
         raise ValueError(f"重放目录不存在：{replay}")
+    nsys_version = None
+    if nsys:
+        version = subprocess.run(["nsys", "--version"], capture_output=True, text=True)
+        nsys_version = version.stdout.strip()
+        if version.returncode or not nsys_version:
+            raise ValueError("无法读取 Nsight Systems 版本")
     output.mkdir(parents=True, exist_ok=False)
     (output / "plan.json").write_bytes(raw)
     modes, output_sequences, missing_modes = {}, {}, {}
@@ -273,16 +336,10 @@ def collect_service_traces(plan_path: Path, output: Path, replay: Path | None = 
                 continue
         directory.mkdir()
         if replay is None:
-            spool = directory / "captured.json"
-            log_path = directory / "backend.log"
-            with log_path.open("wb") as log:
-                worker = subprocess.run([sys.executable, "-m", "simverse.execute.service_trace_vllm",
-                                         str(output / "plan.json"), method, str(spool)],
-                                        stdout=log, stderr=subprocess.STDOUT)
-            if worker.returncode:
-                raise ValueError(f"{method} 的服务进程退出码 {worker.returncode}，详见 {log_path}")
+            spool = _capture_mode(output / "plan.json", method, directory, nsys_version)
             server_raw = spool.read_bytes()
-        modes[method], output_sequences[method] = _package_mode(plan, raw, method, directory, server_raw)
+        source_dir = directory if replay is None else replay / method
+        modes[method], output_sequences[method] = _package_mode(plan, raw, method, directory, server_raw, source_dir)
         if replay is None:
             spool.unlink()
 

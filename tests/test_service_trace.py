@@ -2,9 +2,12 @@
 import asyncio
 import hashlib
 import json
+import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -502,6 +505,227 @@ def test_matched_reconciliation_unions_overlaps_and_keeps_eligibility_scoped(mat
             assert pair["service_metrics_comparable"] and not pair["hardware_eligible"]
             assert pair["candidate_minus_baseline"]["completed_token_per_s"] == 0
             assert pair["hardware_reason"] == "两路须均为硬件采集记录"
+
+
+def _make_nsys_export(db, server, capture_id):
+    """Build an independent, minimal SQLite export in the profiler's own clock."""
+    ms = 1_000_000
+    report_origin = 200 * ms
+    db.executescript("""
+        CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT);
+        CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, eventType INTEGER, globalTid INTEGER,
+                                  endGlobalTid INTEGER, text TEXT, textId INTEGER);
+    """)
+    for api in ("RUNTIME", "DRIVER"):
+        db.execute(f"CREATE TABLE CUPTI_ACTIVITY_KIND_{api} "
+                   "(start INTEGER, end INTEGER, globalTid INTEGER, correlationId INTEGER, nameId INTEGER)")
+    for kind in ("KERNEL", "MEMCPY", "MEMSET"):
+        db.execute(f"CREATE TABLE CUPTI_ACTIVITY_KIND_{kind} "
+                   "(start INTEGER, end INTEGER, globalPid INTEGER, correlationId INTEGER, "
+                   "deviceId INTEGER, contextId INTEGER, streamId INTEGER)")
+    db.executemany("INSERT INTO StringIds VALUES (?, ?)", enumerate(
+        ("cudaLaunchKernel", "cuMemcpyDtoDAsync_v2", "cudaMemsetAsync"), 1))
+    server["nsys"] = {"capture_id": capture_id, "anchors": {}}
+    for name, delta in (("begin", 0), ("end", 101 * ms)):
+        server["nsys"]["anchors"][name] = {"before_ns": ORIGIN + delta - 10, "after_ns": ORIGIN + delta + 10}
+        db.execute("INSERT INTO NVTX_EVENTS VALUES (?, NULL, 34, ?, NULL, ?, NULL)",
+                   (report_origin + delta, (10 << 24) + 1, f"simverse:{capture_id}:anchor:{name}"))
+
+    # The launcher ranges end before the GPU starts. Only the asynchronous activity
+    # intervals yield the pre-registered union [10,25) + [40,50) inside the window.
+    for record in server["rank_observations"]:
+        rank = record["rank"]
+        pid = (20 + rank) << 24
+        tid = pid + 1
+        rows = [(1, "prefill", ["A-native"], 8, 20),
+                (2, "decode", ["A-native", "B-native"], 18, 25) if rank == 0 else
+                (2, "decode", ["A-native", "B-native"], 40, 55)]
+        for step in record["steps"]:
+            for stage in step["phases"]:
+                rows.append((step["step"], stage, step["batch_request_ids"], 12, 13))
+        record["nsys_stages"] = []
+        for index, (step, stage, members, start, end) in enumerate(rows, 1):
+            record["nsys_stages"].append({"step": step, "stage": stage, "request_ids": members})
+            marker = f"simverse:{capture_id}:{rank}:{step}:{stage}"
+            label_id = rank * 100 + index + 10
+            db.execute("INSERT INTO StringIds VALUES (?, ?)", (label_id, marker))
+            launch = report_origin + index * 20_000
+            db.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, 59, ?, NULL, NULL, ?)",
+                       (launch, launch + 1000, tid, label_id))
+            # The two worker processes intentionally reuse correlation IDs.
+            kind, api, name_id = ("KERNEL", "RUNTIME", 1)
+            if index == 2:
+                kind, api, name_id = ("MEMCPY", "DRIVER", 2) if rank == 0 else ("MEMSET", "RUNTIME", 3)
+            db.execute(f"INSERT INTO CUPTI_ACTIVITY_KIND_{api} VALUES (?, ?, ?, ?, ?)",
+                       (launch + 100, launch + 900, tid, index, name_id))
+            db.execute(f"INSERT INTO CUPTI_ACTIVITY_KIND_{kind} VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (report_origin + start * ms, report_origin + end * ms, pid, index, rank, 1, 7))
+    # A different process and a different thread launch work in the 15 ms hole.
+    # Neither launch belongs to the marked thread, even though its time lies in the range.
+    for pid, tid, correlation in ((50 << 24, (50 << 24) + 1, 1), (20 << 24, (20 << 24) + 2, 999)):
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?, ?, 1)",
+                   (report_origin + 20_100, report_origin + 20_900, tid, correlation))
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?, 0, 1, 7)",
+                   (report_origin + 25 * ms, report_origin + 40 * ms, pid, correlation))
+
+
+@pytest.fixture
+def nsys_replay(matched_attribution):
+    plan, replay = matched_attribution
+    for index, method in enumerate(METHODS, 1):
+        with closing(sqlite3.connect(replay / method / "profile.sqlite")) as db, db:
+            def prepare(server):
+                del server["stage_attribution"], server["stage_spans"]
+                for request in server["requests"]:
+                    request["backend_request_id"] = request["request_id"] + "-native"
+                for row in server.get("scheduler_observations", {}).get("rollbacks", []):
+                    # Keep this independent CPU interval inside the covered [40,50) ms.
+                    row["start_ns"] = ORIGIN + (40 + row["step"]) * 1_000_000
+                    row["end_ns"] = row["start_ns"] + 5000
+                _make_nsys_export(db, server, f"{index:032x}")
+            _edit_capture(replay, method, prepare)
+    return plan, replay
+
+
+def test_nsys_sqlite_replay_attributes_gpu_execution_and_retains_source(nsys_replay, tmp_path):
+    plan, replay = nsys_replay
+    out = tmp_path / "nsys-result"
+    result = collect_service_traces(plan, out, replay)
+    assert result["comparison_eligibility"]["eligible"]
+    assert not result["comparison_eligibility"]["hardware_eligible"]
+    for method in METHODS:
+        summary = summarize_request_trace(out / method / "trace.json")
+        assert summary["completed_token_per_s"] == 100
+        assert summary["manifest"]["source_kind"] == "synthetic"
+        clock = summary["manifest"]["nsys_import"]["clock"]
+        assert clock["offset_ns"] == -200_000_000 and clock["uncertainty_ns"] == 10
+        source_bytes = (replay / method / "profile.sqlite").read_bytes()
+        digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
+        assert summary["manifest"]["raw_files"]["profile.sqlite"] == digest
+        assert (out / method / "profile.sqlite").read_bytes() == source_bytes
+        attribution = summary["stage_reconciliation"]["attribution"]
+        assert attribution == result["modes"][method]["stage_reconciliation"]["attribution"]
+        assert (attribution["wall_ns"], attribution["observed_aligned_ns"], attribution["unattributed_ns"]) == (
+            40_000_000, 25_000_000, 15_000_000)
+        trace = json.loads((out / method / "trace.json").read_text(encoding="utf-8"))
+        stages = [row for row in trace["spans"] if row.get("rank") is not None and row["stage"] == "decode"]
+        assert {(row["rank"], row["start_ns"], row["end_ns"]) for row in stages} == {
+            (0, 18_000_000, 25_000_000), (1, 40_000_000, 55_000_000)}
+        assert all(set(trace["batches"][row["batch_id"]]) == {"A", "B"} for row in stages)
+
+
+def test_nsys_replay_missing_anchor_range_or_activity_preserves_unknown(nsys_replay, tmp_path):
+    plan, replay = nsys_replay
+    for method, query in (
+        ("baseline", "DELETE FROM NVTX_EVENTS WHERE text LIKE '%:anchor:end'"),
+        ("dflash_v1", "DELETE FROM NVTX_EVENTS WHERE textId IN "
+                      "(SELECT id FROM StringIds WHERE value LIKE '%:1:2:decode')"),
+        ("mtp", "DELETE FROM CUPTI_ACTIVITY_KIND_MEMCPY"),
+    ):
+        with closing(sqlite3.connect(replay / method / "profile.sqlite")) as db, db:
+            db.execute(query)
+    result = collect_service_traces(plan, tmp_path / "nsys-gaps", replay)
+    for mode in result["modes"].values():
+        attribution = mode["stage_reconciliation"]["attribution"]
+        assert mode["metrics"]["completed_token_per_s"] == 100
+        assert attribution["unattributed_ns"] is None and attribution["reasons"]
+    baseline = result["modes"]["baseline"]["stage_reconciliation"]["attribution"]
+    assert baseline["unaligned_span_ids"] and baseline["observed_aligned_ns"] is None
+    for method in ("dflash_v1", "mtp"):
+        attribution = result["modes"][method]["stage_reconciliation"]["attribution"]
+        assert attribution["missing_span_ids"] and attribution["observed_aligned_ns"] is not None
+        assert not result["comparison_eligibility"]["pairs"][method]["eligible"]
+
+
+def test_nsys_partial_capture_cannot_qualify_from_surviving_evidence(nsys_replay, tmp_path):
+    plan, replay = nsys_replay
+    # All baseline activities end by 48 ms, but the clock anchor stops at 49 ms
+    # and cannot certify the full [10,50) service window.
+    with closing(sqlite3.connect(replay / "baseline" / "profile.sqlite")) as db, db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_MEMSET SET end=248000000")
+        db.execute("UPDATE NVTX_EVENTS SET start=249000000 WHERE text LIKE '%:anchor:end'")
+    _edit_capture(replay, "baseline", lambda raw: raw["nsys"]["anchors"]["end"].update(
+        before_ns=ORIGIN + 48_999_990, after_ns=ORIGIN + 49_000_010))
+
+    # The other TP rank and this rank's independent CUDA event record still
+    # show that the verification step happened.
+    def lose_verify(raw):
+        rank = next(row for row in raw["rank_observations"] if row["rank"] == 1)
+        rank["nsys_stages"] = [row for row in rank["nsys_stages"]
+                               if (row["step"], row["stage"]) != (2, "verify")]
+    _edit_capture(replay, "dflash_v1", lose_verify)
+    with closing(sqlite3.connect(replay / "dflash_v1" / "profile.sqlite")) as db, db:
+        db.execute("DELETE FROM NVTX_EVENTS WHERE textId IN "
+                   "(SELECT id FROM StringIds WHERE value LIKE '%:1:2:verify')")
+
+    # A second launch inside a valid MTP prefill range lacks its activity.
+    with closing(sqlite3.connect(replay / "mtp" / "profile.sqlite")) as db, db:
+        db.execute("INSERT INTO StringIds VALUES (1010, 'cuLaunchKernel')")
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_DRIVER "
+                   "SELECT start+200, end-200, globalTid, 9999, 1010 FROM NVTX_EVENTS "
+                   "WHERE textId IN (SELECT id FROM StringIds WHERE value LIKE '%:0:1:prefill')")
+
+    out = tmp_path / "nsys-partial"
+    result = collect_service_traces(plan, out, replay)
+    for method in METHODS:
+        summary = summarize_request_trace(out / method / "trace.json")
+        assert summary["stage_reconciliation"]["phase_coverage_complete"]
+        assert summary["stage_reconciliation"]["attribution"]["unattributed_ns"] is None
+        assert summary["manifest"]["nsys_import"]["missing"]
+    assert not result["comparison_eligibility"]["eligible"]
+
+
+def test_cli_profiles_each_method_and_replays_without_nsys(nsys_replay, tmp_path, monkeypatch, capsys):
+    from simverse.cli import main
+
+    plan, replay = nsys_replay
+    captured = tmp_path / "nsys-cli"
+    calls = []
+
+    def fake_nsys(args, **kwargs):
+        assert args[0] == "nsys"
+        calls.append(args)
+        if args[1] == "--version":
+            return subprocess.CompletedProcess(args, 0, stdout="Nsight Systems (fixture)\n")
+        output = Path(args[args.index("-o") + 1])
+        if args[1] == "profile":
+            assert "--trace=cuda,nvtx" in args and "--cuda-graph-trace=node" in args
+            method, spool, flag = args[-3:]
+            assert method == output.parent.name and flag == "--nsys"
+            shutil.copyfile(replay / method / "server.json", spool)
+            output.with_suffix(".nsys-rep").write_bytes(b"fixture")
+        else:
+            assert args[1] == "export" and "--type=sqlite" in args
+            assert Path(args[-1]).read_bytes() == b"fixture"
+            shutil.copyfile(replay / output.parent.name / "profile.sqlite", output)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_nsys)
+    main(["collect-service-trace", str(plan), str(captured), "--nsys"])
+    result = json.loads(capsys.readouterr().out)
+    assert [args[1] for args in calls] == ["--version", *(["profile", "export"] * len(METHODS))]
+    for index, method in enumerate(METHODS):
+        row = json.loads((captured / method / "server.json").read_text(encoding="utf-8"))
+        assert row["runtime"]["nsys"]["version"] == "Nsight Systems (fixture)"
+        assert row["nsys"]["commands"] == calls[2 * index + 1:2 * index + 3]
+
+    profile = captured / "mtp" / "profile.sqlite"
+    with profile.open("ab") as stream:
+        stream.write(b"tampered")
+    with pytest.raises(ValueError, match="SHA256.*profile.sqlite"):
+        summarize_request_trace(captured / "mtp" / "trace.json")
+    with pytest.raises(ValueError, match="profile.sqlite.*SHA256"):
+        collect_service_traces(plan, tmp_path / "modified", captured)
+    profile.unlink()
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("replay launched a process"))
+    out = tmp_path / "nsys-archived"
+    replayed = collect_service_traces(plan, out, captured)
+    assert replayed["modes"]["baseline"] == result["modes"]["baseline"]
+    assert replayed["comparison_eligibility"]["pairs"]["dflash_v1"]["eligible"]
+    incomplete = summarize_request_trace(out / "mtp" / "trace.json")
+    assert "profile.sqlite" in incomplete["manifest"]["nsys_import"]["reason"]
+    assert incomplete["stage_reconciliation"]["attribution"]["unattributed_ns"] is None
+    assert not replayed["comparison_eligibility"]["pairs"]["mtp"]["eligible"]
 
 
 def test_cross_clock_attribution_keeps_local_busy_but_not_residual(matched_attribution, tmp_path):
