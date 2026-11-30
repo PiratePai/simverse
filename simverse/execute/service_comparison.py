@@ -116,31 +116,62 @@ def _paired_distribution(values, reason):
     return {"valid_pair_count": len(values), "median": center, "mad": mad, "reason": reason}
 
 
+def _summarize_profiler_pairs(scheduled):
+    pairs = [pair for pair in scheduled if pair["paired"]]
+    identities = {pair.get("series_identity") for pair in pairs}
+    sources = {pair["traces"]["off"]["source_kind"] for pair in pairs}
+    reason = None
+    if not pairs:
+        reason = "缺少有效的 Nsight 开关配对"
+    elif len(identities) != 1 or not all(identities) or len(sources) != 1:
+        reason = "重复试次的采集来源或运行身份缺失或不一致"
+        pairs = []
+    metrics = {}
+    for name in _PROFILER_METRICS:
+        metrics[name] = {}
+        for field in ("delta", "overhead_percent"):
+            values = [pair["metrics"][name][field] for pair in pairs]
+            metrics[name][field] = _paired_distribution([v for v in values if v is not None], reason)
+    return {
+        "expected_pair_count": len(scheduled), "valid_pair_count": len(pairs),
+        "hardware_pair_count": sum(pair["hardware_eligible"] for pair in pairs),
+        "source_kind": next(iter(sources)) if len(sources) == 1 else None,
+        "reason": reason, "metrics": metrics,
+    }
+
+
+def _compare_order_medians(on_first, off_first, reason):
+    difference = opposite_sign = None
+    if reason is None:
+        missing = [label for label, value in (("先开组", on_first), ("先关组", off_first)) if value is None]
+        if missing:
+            reason = "、".join(missing) + "缺少该指标的有效配对"
+        else:
+            difference = on_first - off_first
+            opposite_sign = on_first < 0 < off_first or off_first < 0 < on_first
+    return {"on_first_minus_off_first": difference, "opposite_sign": opposite_sign, "reason": reason}
+
+
 def aggregate_profiler_repetitions(rounds):
-    """Give each independent, comparable on/off pair one vote per available metric."""
+    """Give each validated pair one vote, overall and within its recorded execution order."""
     result = {}
     for method in METHODS:
-        pairs = [record["pairs"][method] for record in rounds if record["pairs"][method]["paired"]]
-        identities = {pair.get("series_identity") for pair in pairs}
-        sources = {pair["traces"]["off"]["source_kind"] for pair in pairs}
-        reason = None
-        if not pairs:
-            reason = "缺少有效的 Nsight 开关配对"
-        elif len(identities) != 1 or not all(identities) or len(sources) != 1:
-            reason = "重复试次的采集来源或运行身份缺失或不一致"
-            pairs = []
-        metrics = {}
-        for name in _PROFILER_METRICS:
-            metrics[name] = {}
-            for field in ("delta", "overhead_percent"):
-                values = [pair["metrics"][name][field] for pair in pairs]
-                metrics[name][field] = _paired_distribution([v for v in values if v is not None], reason)
-        result[method] = {
-            "expected_pair_count": len(rounds), "valid_pair_count": len(pairs),
-            "hardware_pair_count": sum(pair["hardware_eligible"] for pair in pairs),
-            "source_kind": next(iter(sources)) if len(sources) == 1 else None,
-            "reason": reason, "metrics": metrics,
+        overall = _summarize_profiler_pairs([row["pairs"][method] for row in rounds])
+        by_order = {}
+        for arm in ("off", "on"):
+            scheduled = [row["pairs"][method] for row in rounds if row["arm_order"][0] == arm]
+            by_order[f"{arm}_first"] = _summarize_profiler_pairs(scheduled)
+        on_first = by_order["on_first"]["metrics"]
+        off_first = by_order["off_first"]["metrics"]
+        comparison = {
+            name: {
+                field: _compare_order_medians(on_first[name][field]["median"], off_first[name][field]["median"],
+                                             overall["reason"])
+                for field in fields
+            }
+            for name, fields in overall["metrics"].items()
         }
+        result[method] = {**overall, "by_order": by_order, "order_comparison": comparison}
     return result
 
 

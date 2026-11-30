@@ -981,6 +981,64 @@ def test_nsys_repetitions_reduce_cross_window_pairs_and_exclude_only_missing_sam
         assert summarize_request_trace(out / reference["path"])["trace_sha256"] == reference["trace_sha256"]
 
 
+def test_nsys_repetitions_compare_order_medians_from_each_arms_window(repeated_nsys_inputs, tmp_path):
+    plan, replay = repeated_nsys_inputs
+    second, third = replay / "repeat-002", replay / "repeat-003"
+    # Baseline: off-first slowdown, on-first speedup, off-first tie.
+    _edit_capture(second / "off", "baseline", lambda raw: _finish_b_c(raw, 50, 20))
+    _edit_capture(second / "on", "baseline", lambda raw: _finish_b_c(raw, 48, 16))
+    _edit_capture(third / "on", "baseline", lambda raw: _finish_b_c(raw, 48, 16))
+    for arm in ("off", "on"):
+        (second / arm / "dflash_v1").rename(tmp_path / f"omitted-dflash-{arm}")
+    _edit_capture(second / "off", "mtp", lambda raw: _finish_b_c(raw, 50, 50))
+    result = collect_service_traces(plan, tmp_path / "order", replay, nsys_pair=True, repetitions=3)
+
+    baseline = result["aggregate"]["baseline"]
+    off_first, on_first = (baseline["by_order"][order] for order in ("off_first", "on_first"))
+    for group, count in ((off_first, 2), (on_first, 1)):
+        assert (group["expected_pair_count"], group["valid_pair_count"], group["hardware_pair_count"]) == (
+            count, count, 0)
+    # The odd rounds have one signed cost and one zero. The even round reverses the arms.
+    for metric, off_median, on_median, absolute_gap in (
+        ("completed_token_per_s", 37.5, -300, 112.5),
+        ("event_token_per_s", 20, -200 / 3, 75),
+        ("ttft_p50_ms", 50, -50, -6),
+        ("ttft_p95_ms", 50 / 3, -25, -3),
+    ):
+        odd = off_first["metrics"][metric]["overhead_percent"]
+        even = on_first["metrics"][metric]["overhead_percent"]
+        assert (odd["valid_pair_count"], odd["median"], odd["mad"]) == pytest.approx((2, off_median, off_median))
+        assert even["valid_pair_count"] == 1 and even["median"] == pytest.approx(on_median)
+        assert even["mad"] is None
+        for field, gap in (("overhead_percent", on_median - off_median), ("delta", absolute_gap)):
+            comparison = baseline["order_comparison"][metric][field]
+            assert comparison["on_first_minus_off_first"] == pytest.approx(gap)
+            assert comparison["opposite_sign"] is True and comparison["reason"] is None
+
+    dflash = result["aggregate"]["dflash_v1"]
+    available, missing = (dflash["by_order"][order] for order in ("off_first", "on_first"))
+    assert (available["valid_pair_count"], missing["valid_pair_count"], missing["expected_pair_count"]) == (2, 0, 1)
+    assert available["metrics"]["completed_token_per_s"]["overhead_percent"]["median"] == -300
+    for metric, fields in dflash["order_comparison"].items():
+        for field, comparison in fields.items():
+            observation = missing["metrics"][metric][field]
+            assert (observation["valid_pair_count"], observation["median"], observation["mad"]) == (0, None, None)
+            assert observation["reason"] and comparison["reason"]
+            assert comparison["on_first_minus_off_first"] is None and comparison["opposite_sign"] is None
+
+    mtp = result["aggregate"]["mtp"]
+    on_first = mtp["by_order"]["on_first"]
+    throughput = on_first["metrics"]["completed_token_per_s"]
+    assert on_first["valid_pair_count"] == throughput["delta"]["valid_pair_count"] == 1
+    assert throughput["overhead_percent"]["valid_pair_count"] == 0
+    gap = mtp["order_comparison"]["completed_token_per_s"]["delta"]
+    assert (gap["on_first_minus_off_first"], gap["opposite_sign"], gap["reason"]) == (100, False, None)
+    for metric in ("completed_token_per_s", "ttft_p50_ms", "ttft_p95_ms"):
+        comparison = mtp["order_comparison"][metric]["overhead_percent"]
+        assert comparison["on_first_minus_off_first"] is None and comparison["opposite_sign"] is None
+        assert comparison["reason"]
+
+
 def test_nsys_repetitions_do_not_pool_different_setups_or_count_misplaced_trials(repeated_nsys_inputs, tmp_path):
     plan, replay = repeated_nsys_inputs
     second, third = replay / "repeat-002", replay / "repeat-003"
@@ -1001,6 +1059,13 @@ def test_nsys_repetitions_do_not_pool_different_setups_or_count_misplaced_trials
     assert all(r["pairs"]["baseline"]["paired"] for r in result["rounds"])
     assert baseline["valid_pair_count"] == 0 and baseline["reason"]
     assert baseline["metrics"]["completed_token_per_s"]["delta"]["median"] is None
+    for order, count in (("off_first", 2), ("on_first", 1)):
+        group = baseline["by_order"][order]
+        assert group["valid_pair_count"] == count
+        assert group["metrics"]["completed_token_per_s"]["overhead_percent"]["median"] == 75
+    comparison = baseline["order_comparison"]["completed_token_per_s"]["overhead_percent"]
+    assert comparison["on_first_minus_off_first"] is None and comparison["opposite_sign"] is None
+    assert comparison["reason"]
     for row in result["rounds"]:
         for method in ("dflash_v1", "mtp"):
             pair = row["pairs"][method]
