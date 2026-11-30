@@ -1,4 +1,10 @@
 """Pair already-reduced service traces and keep evidence gates explicit."""
+from statistics import median
+
+from .request_trace import METHODS
+
+
+_PROFILER_METRICS = ("completed_token_per_s", "event_token_per_s", "ttft_p50_ms", "ttft_p95_ms")
 
 
 def comparison_metrics(summary):
@@ -75,7 +81,7 @@ def compare_profiler_pair(plan, off, on, off_outputs, on_outputs, missing):
     pair_reason = next((reason for reason in checks.values() if reason is not None), None)
     arms = {"off": off, "on": on}
     metrics = {}
-    for name in ("completed_token_per_s", "event_token_per_s", "ttft_p50_ms", "ttft_p95_ms"):
+    for name in _PROFILER_METRICS:
         values = {arm: row["metrics"][name] if row is not None else None for arm, row in arms.items()}
         before, after = values["off"], values["on"]
         reason = pair_reason
@@ -96,6 +102,46 @@ def compare_profiler_pair(plan, off, on, off_outputs, on_outputs, missing):
             "output_mismatches": mismatches, "max_arrival_delta_ns": pair_drift,
             "sample_counts": {arm: row["ttft_sample_count"] if row is not None else None for arm, row in arms.items()},
             "metrics": metrics}
+
+
+def _paired_distribution(values, reason):
+    center = median(values) if values else None
+    mad = None
+    if len(values) >= 2:
+        mad = median(abs(value - center) for value in values)
+    elif values:
+        reason = "仅有一个有效配对，轮间波动未知"
+    elif reason is None:
+        reason = "缺少可归约的配对指标值"
+    return {"valid_pair_count": len(values), "median": center, "mad": mad, "reason": reason}
+
+
+def aggregate_profiler_repetitions(rounds):
+    """Give each independent, comparable on/off pair one vote per available metric."""
+    result = {}
+    for method in METHODS:
+        pairs = [record["pairs"][method] for record in rounds if record["pairs"][method]["paired"]]
+        identities = {pair.get("series_identity") for pair in pairs}
+        sources = {pair["traces"]["off"]["source_kind"] for pair in pairs}
+        reason = None
+        if not pairs:
+            reason = "缺少有效的 Nsight 开关配对"
+        elif len(identities) != 1 or not all(identities) or len(sources) != 1:
+            reason = "重复试次的采集来源或运行身份缺失或不一致"
+            pairs = []
+        metrics = {}
+        for name in _PROFILER_METRICS:
+            metrics[name] = {}
+            for field in ("delta", "overhead_percent"):
+                values = [pair["metrics"][name][field] for pair in pairs]
+                metrics[name][field] = _paired_distribution([v for v in values if v is not None], reason)
+        result[method] = {
+            "expected_pair_count": len(rounds), "valid_pair_count": len(pairs),
+            "hardware_pair_count": sum(pair["hardware_eligible"] for pair in pairs),
+            "source_kind": next(iter(sources)) if len(sources) == 1 else None,
+            "reason": reason, "metrics": metrics,
+        }
+    return result
 
 
 def compare_modes(plan, modes, outputs, missing_modes):

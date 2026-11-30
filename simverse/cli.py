@@ -2,7 +2,7 @@
 
 命令：
   simverse archive {run,sweep,export}  v0.1 离线归档重放
-  simverse collect-service-trace plan.json out-dir [--nsys | --nsys-pair] [--replay raw-dir]   服务端采集
+  simverse collect-service-trace plan.json out-dir [--nsys | --nsys-pair [--repetitions N]] [--replay raw-dir]
   simverse trace-summary request-trace.json   离线请求轨迹摘要
   simverse serve [--host --port]                              启动 Web 工作台
   simverse list [models|drafts|devices|formulas]        注册表
@@ -186,13 +186,18 @@ def cmd_collect_service_trace(args):
     from .execute.service_trace import collect_service_traces
 
     try:
-        result = collect_service_traces(args.plan, args.out_dir, args.replay, nsys=args.nsys, nsys_pair=args.nsys_pair)
+        result = collect_service_traces(args.plan, args.out_dir, args.replay, nsys=args.nsys,
+                                        nsys_pair=args.nsys_pair, repetitions=args.repetitions)
     except (ValueError, OSError) as exc:
         print(f"服务端轨迹采集失败：{exc}", file=sys.stderr)
         raise SystemExit(2) from None
     _dump(js_safe(result), None)
-    if args.nsys_pair and args.replay is None and any(not pair["paired"] for pair in result["pairs"].values()):
-        raise SystemExit(2)
+    if args.nsys_pair and args.replay is None:
+        if "aggregate" in result:
+            if any(row["valid_pair_count"] < result["repetitions"] for row in result["aggregate"].values()):
+                raise SystemExit(2)
+        elif any(not pair["paired"] for pair in result["pairs"].values()):
+            raise SystemExit(2)
 
 
 def cmd_trace_summary(args):
@@ -265,6 +270,7 @@ def main(argv=None):
     profiler = p_collect.add_mutually_exclusive_group()
     profiler.add_argument("--nsys", action="store_true", help="用 Nsight Systems 采集各方法的 NVTX 和 CUDA activity")
     profiler.add_argument("--nsys-pair", action="store_true", help="逐方法配对 Nsight 开关试次，比较吞吐与 TTFT")
+    p_collect.add_argument("--repetitions", type=int, metavar="N", help="独立配对轮数，奇偶轮交替开关顺序")
     p_collect.set_defaults(fn=cmd_collect_service_trace)
     p_trace = sub.add_parser("trace-summary", help="离线请求轨迹校验与服务端 TTFT 摘要")
     p_trace.add_argument("trace_file")

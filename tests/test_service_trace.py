@@ -751,19 +751,21 @@ def nsys_pair_replay(nsys_replay, tmp_path):
         raw["nsys_enabled"] = True
         raw["runtime"]["nsys"] = {"version": "fixture", "options": ["--trace=cuda,nvtx"]}
 
-    def delay(raw):
-        # B finishes at the excluded right boundary; C's TTFT increases to 8 ms.
-        b, c = raw["requests"][1:3]
-        for request, stage, stop in ((b, "decode", 50_000_000), (c, "prefill", 20_000_000)):
-            request["terminal_ns"] = request["chunks"][-1]["time_ns"] = stop
-            request["phase_spans"][stage]["end_ns"] = stop
-
     for method in METHODS:
         _edit_capture(off, method, disable)
         _edit_capture(on, method, enable)
-    _edit_capture(on, "baseline", delay)
-    _edit_capture(off, "dflash_v1", delay)
+    _edit_capture(on, "baseline", lambda raw: _finish_b_c(raw, 50, 20))
+    _edit_capture(off, "dflash_v1", lambda raw: _finish_b_c(raw, 50, 20))
     return plan, replay
+
+
+def _finish_b_c(raw, b_ms, c_ms):
+    """Set B's last group and C's sole token, keeping their request spans consistent."""
+    b, c = raw["requests"][1:3]
+    for request, stage, stop_ms in ((b, "decode", b_ms), (c, "prefill", c_ms)):
+        stop = stop_ms * 1_000_000
+        request["terminal_ns"] = request["chunks"][-1]["time_ns"] = stop
+        request["phase_spans"][stage]["end_ns"] = stop
 
 
 def test_nsys_pair_reduces_each_switch_trial_from_its_own_trace(nsys_pair_replay, tmp_path, monkeypatch, capsys):
@@ -861,13 +863,7 @@ def test_nsys_pair_uses_profiler_evidence_independently_of_stage_coverage(nsys_p
 def test_nsys_pair_zero_reference_and_missing_ttft_keep_throughput(nsys_pair_replay, tmp_path):
     plan, replay = nsys_pair_replay
 
-    def finish_at_boundary(raw):
-        for request in raw["requests"][1:3]:
-            request["terminal_ns"] = request["chunks"][-1]["time_ns"] = 50_000_000
-            stage = "decode" if request["request_id"] == "B" else "prefill"
-            request["phase_spans"][stage]["end_ns"] = 50_000_000
-
-    _edit_capture(replay / "off", "baseline", finish_at_boundary)
+    _edit_capture(replay / "off", "baseline", lambda raw: _finish_b_c(raw, 50, 50))
     pairs = collect_service_traces(plan, tmp_path / "partial-metrics", replay, nsys_pair=True)["pairs"]
     baseline = pairs["baseline"]
     assert baseline["paired"] and baseline["sample_counts"] == {"off": 0, "on": 1}
@@ -915,6 +911,193 @@ def test_nsys_pair_collects_six_workers_and_records_one_failure(nsys_pair_replay
     assert baseline["traces"]["on"] is None and baseline["metrics"]["completed_token_per_s"]["off"] == 100
     for method in ("dflash_v1", "mtp"):
         assert result["pairs"][method]["paired"]
+
+
+@pytest.fixture
+def repeated_nsys_inputs(nsys_pair_replay, tmp_path):
+    plan, pair = nsys_pair_replay
+    replay = tmp_path / "repeated-inputs"
+    for number in (1, 2, 3):
+        root = replay / f"repeat-{number:03d}"
+        shutil.copytree(pair, root, ignore=shutil.ignore_patterns("profile.sqlite"))
+        order = ("off", "on") if number % 2 else ("on", "off")
+        for index, method in enumerate(METHODS, 1):
+            for position, arm in enumerate(order, 1):
+                path = root / arm / method / "server.json"
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw["profiler_trial"] = {
+                    "series_id": "repeat-fixture", "repetition": number, "position": position,
+                    "trial_id": f"trial-{number}-{method}-{arm}",
+                }
+                if arm == "on":
+                    with closing(sqlite3.connect(path.with_name("profile.sqlite"))) as db, db:
+                        _make_nsys_export(db, raw, f"{number * 10 + index:032x}")
+                path.write_text(json.dumps(raw), encoding="utf-8")
+    return plan, replay
+
+
+def test_nsys_repetitions_reduce_cross_window_pairs_and_exclude_only_missing_samples(repeated_nsys_inputs, tmp_path):
+    plan, replay = repeated_nsys_inputs
+    second, third = replay / "repeat-002", replay / "repeat-003"
+    # Baseline moves B's last group across the right boundary in opposite directions.
+    _edit_capture(second / "on", "baseline", lambda raw: _finish_b_c(raw, 48, 16))
+    _edit_capture(third / "on", "baseline", lambda raw: _finish_b_c(raw, 48, 16))
+    _edit_capture(third / "off", "baseline", lambda raw: _finish_b_c(raw, 50, 20))
+    (second / "on" / "dflash_v1" / "server.json").unlink()
+    (third / "off" / "dflash_v1" / "server.json").unlink()
+    _edit_capture(second / "off", "mtp", lambda raw: _finish_b_c(raw, 50, 50))
+    _edit_capture(third / "on", "mtp", lambda raw: _finish_b_c(raw, 50, 20))
+
+    out = tmp_path / "reduced"
+    result = collect_service_traces(plan, out, replay, nsys_pair=True, repetitions=3)
+    rounds = result["rounds"]
+    assert result["repetitions"] == 3
+    assert [row["repetition"] for row in rounds] == [1, 2, 3]
+    assert [row["arm_order"] for row in rounds] == [["off", "on"], ["on", "off"], ["off", "on"]]
+    baseline = [row["pairs"]["baseline"] for row in rounds]
+    assert [p["metrics"]["completed_token_per_s"]["overhead_percent"] for p in baseline] == [75, 0, -300]
+    assert [p["sample_counts"] for p in baseline] == [{"off": 2, "on": 1}, {"off": 2, "on": 2}, {"off": 1, "on": 2}]
+    stats = result["aggregate"]
+    for metric, mad in (("completed_token_per_s", 75), ("event_token_per_s", 40),
+                        ("ttft_p50_ms", 50), ("ttft_p95_ms", 25)):
+        observation = stats["baseline"]["metrics"][metric]["overhead_percent"]
+        assert (observation["valid_pair_count"], observation["median"], observation["mad"]) == (3, 0, mad)
+    dflash = stats["dflash_v1"]
+    assert (dflash["expected_pair_count"], dflash["valid_pair_count"], dflash["hardware_pair_count"]) == (3, 1, 0)
+    assert [p["pairs"]["dflash_v1"]["paired"] for p in rounds] == [True, False, False]
+    single = dflash["metrics"]["completed_token_per_s"]["overhead_percent"]
+    assert (single["valid_pair_count"], single["median"], single["mad"]) == (1, -300, None)
+    assert single["reason"]
+    mtp = stats["mtp"]["metrics"]
+    absolute = mtp["completed_token_per_s"]["delta"]
+    relative = mtp["completed_token_per_s"]["overhead_percent"]
+    assert (absolute["valid_pair_count"], absolute["median"], absolute["mad"]) == (3, 0, 75)
+    assert (relative["valid_pair_count"], relative["median"], relative["mad"]) == (2, 37.5, 37.5)
+    assert mtp["ttft_p50_ms"]["delta"]["valid_pair_count"] == 2
+    assert mtp["event_token_per_s"]["delta"]["valid_pair_count"] == 3
+    for arm in ("off", "on"):
+        reference = baseline[1]["traces"][arm]
+        assert reference["path"] == f"repeat-002/{arm}/baseline/trace.json"
+        assert summarize_request_trace(out / reference["path"])["trace_sha256"] == reference["trace_sha256"]
+
+
+def test_nsys_repetitions_do_not_pool_different_setups_or_count_misplaced_trials(repeated_nsys_inputs, tmp_path):
+    plan, replay = repeated_nsys_inputs
+    second, third = replay / "repeat-002", replay / "repeat-003"
+    # A different profiler setting still gives a legitimate within-round comparison.
+    _edit_capture(second / "on", "baseline", lambda raw: raw["runtime"]["nsys"].update(version="different"))
+    _edit_capture(second / "on", "dflash_v1", lambda raw: raw["profiler_trial"].update(position=2))
+    # The same trial ID in a new slot is still a replay of one observation.
+    _edit_capture(third / "off", "dflash_v1", lambda raw: raw["profiler_trial"].update(
+        trial_id="trial-1-dflash_v1-off"))
+    _edit_capture(replay / "repeat-001" / "off", "mtp", lambda raw: raw.pop("profiler_trial"))
+    # An already-used SQLite export still identifies the same profiled observation despite new trial IDs.
+    original = second / "on" / "mtp"
+    nsys = json.loads((original / "server.json").read_text(encoding="utf-8"))["nsys"]
+    _edit_capture(third / "on", "mtp", lambda raw: raw.update(nsys=nsys))
+    shutil.copyfile(original / "profile.sqlite", third / "on" / "mtp" / "profile.sqlite")
+    result = collect_service_traces(plan, tmp_path / "mismatched", replay, nsys_pair=True, repetitions=3)
+    baseline = result["aggregate"]["baseline"]
+    assert all(r["pairs"]["baseline"]["paired"] for r in result["rounds"])
+    assert baseline["valid_pair_count"] == 0 and baseline["reason"]
+    assert baseline["metrics"]["completed_token_per_s"]["delta"]["median"] is None
+    for row in result["rounds"]:
+        for method in ("dflash_v1", "mtp"):
+            pair = row["pairs"][method]
+            assert not pair["paired"] and pair["checks"]["trial_identity"]
+    mtp = result["aggregate"]["mtp"]["metrics"]["completed_token_per_s"]["overhead_percent"]
+    assert (mtp["valid_pair_count"], mtp["median"], mtp["mad"]) == (0, None, None)
+    assert mtp["reason"]
+
+
+def test_nsys_repetitions_launch_in_alternating_order_and_replay_archived_plan(
+        repeated_nsys_inputs, tmp_path, monkeypatch, capsys):
+    from simverse.cli import main
+
+    plan, replay = repeated_nsys_inputs
+    out = tmp_path / "alternating"
+    launches = []
+
+    def run(args, **kwargs):
+        if args[:2] == ["nsys", "--version"]:
+            return _fixture_nsys_command(args, replay)
+        profiled = args[0] == "nsys"
+        destination = Path(args[args.index("-o") + 1]) if profiled else Path(args[-1])
+        repeat, arm, method = destination.parent.relative_to(out).parts
+        if profiled:
+            result = _fixture_nsys_command(args, replay / repeat / "on")
+            if args[1] == "export":
+                return result
+        else:
+            assert args[1:3] == ["-m", "simverse.execute.service_trace_vllm"]
+            shutil.copyfile(replay / repeat / arm / method / "server.json", destination)
+            result = subprocess.CompletedProcess(args, 0)
+        assert arm == ("on" if profiled else "off")
+        launches.append((repeat, method, arm))
+        # The launcher must stamp each independent trial itself.
+        spool = Path(args[-2] if profiled else args[-1])
+        raw = json.loads(spool.read_text(encoding="utf-8"))
+        del raw["profiler_trial"]
+        spool.write_text(json.dumps(raw), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run)
+    main(["collect-service-trace", str(plan), str(out), "--nsys-pair", "--repetitions", "3"])
+    captured = json.loads(capsys.readouterr().out)
+    expected = [(repeat, method, arm) for repeat, order in (
+        ("repeat-001", ("off", "on")), ("repeat-002", ("on", "off")), ("repeat-003", ("off", "on")))
+        for method in METHODS for arm in order]
+    assert launches == expected
+    schedule = json.loads((out / "profiler_schedule.json").read_text(encoding="utf-8"))
+    assert schedule["repetitions"] == 3 and schedule["plan_sha256"] == captured["plan_sha256"]
+    observed = []
+    raw_only = tmp_path / "raw-only"
+    raw_only.mkdir()
+    shutil.copyfile(out / "profiler_schedule.json", raw_only / "profiler_schedule.json")
+    for index, (repeat, method, arm) in enumerate(launches):
+        directory = out / repeat / arm / method
+        archived = raw_only / repeat / arm / method
+        archived.mkdir(parents=True)
+        shutil.copyfile(directory / "server.json", archived / "server.json")
+        if arm == "on":
+            shutil.copyfile(directory / "profile.sqlite", archived / "profile.sqlite")
+        raw = json.loads((directory / "server.json").read_text(encoding="utf-8"))
+        trial = raw["profiler_trial"]
+        assert (trial["repetition"], trial["position"], trial["series_id"]) == (
+            index // 6 + 1, index % 2 + 1, schedule["series_id"])
+        observed.append(trial["trial_id"])
+    assert len(set(observed)) == 18
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("replay launched a process"))
+    main(["collect-service-trace", str(plan), str(tmp_path / "replayed"), "--nsys-pair", "--replay", str(raw_only)])
+    assert json.loads(capsys.readouterr().out) == captured
+
+
+def test_nsys_repetitions_honor_archived_count_when_last_round_is_absent(repeated_nsys_inputs, tmp_path, capsys):
+    from simverse.cli import main
+
+    plan, replay = repeated_nsys_inputs
+    (replay / "repeat-003").rename(tmp_path / "omitted-last-round")
+    schedule = {"plan_sha256": "sha256:" + hashlib.sha256(plan.read_bytes()).hexdigest(),
+                "series_id": "repeat-fixture", "repetitions": 3}
+    (replay / "profiler_schedule.json").write_text(json.dumps(schedule), encoding="utf-8")
+    args = ["--nsys-pair", "--replay", str(replay)]
+    main(["collect-service-trace", str(plan), str(tmp_path / "partial"), *args])
+    result = json.loads(capsys.readouterr().out)
+    assert result["repetitions"] == len(result["rounds"]) == 3
+    last = result["rounds"][-1]
+    assert last["repetition"] == 3 and last["arm_order"] == ["off", "on"]
+    for method in METHODS:
+        pair = last["pairs"][method]
+        assert not pair["paired"] and pair["traces"] == {"off": None, "on": None}
+        aggregate = result["aggregate"][method]
+        assert (aggregate["expected_pair_count"], aggregate["valid_pair_count"]) == (3, 2)
+
+    for count, error in (("2", "归档"), ("0", "正整数"), ("-1", "正整数")):
+        rejected = tmp_path / f"rejected-{count}"
+        with pytest.raises(SystemExit) as failure:
+            main(["collect-service-trace", str(plan), str(rejected), *args, "--repetitions", count])
+        assert failure.value.code == 2 and error in capsys.readouterr().err
+        assert not rejected.exists()
 
 
 def test_cross_clock_attribution_keeps_local_busy_but_not_residual(matched_attribution, tmp_path):
