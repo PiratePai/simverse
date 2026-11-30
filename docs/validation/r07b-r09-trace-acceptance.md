@@ -156,6 +156,23 @@ python -m simverse.cli collect-service-trace series/plan.json replayed --nsys-pa
 
 三轮离线样本复用上文的请求 B、C，按每轮各侧的半开窗口分别归约。baseline 的完成吞吐开销为 +75%、0%、−300%，中位数为 0%，MAD 为 75 个百分点。TTFT P50 和 P95 开销的中位数均为 0%，MAD 分别为 50 和 25 个百分点。DFlash 的第 2、3 轮各缺相反的一侧，有效配对数为 1。MTP 有 3 个完整配对，其中一轮关闭侧的完成吞吐为零，完成吞吐相对开销只有 2 个有效值，中位数为 37.5%，MAD 为 37.5 个百分点。复验命令为 `python -m pytest -q tests/test_service_trace.py -k nsys_repetitions`。
 
+### 先开与先关的开销比较
+
+运行上面的多轮采集或重放命令后，查看 `profiler_overhead.json` 的 `aggregate.<方法>.by_order`。`on_first` 表示先开 Nsight，`off_first` 表示先关。预定配对数按轮次的执行顺序计数，有效配对须通过两侧原始记录的执行位置和身份校验。每组分别给出完成请求吞吐、提交事件吞吐、TTFT P50 和 P95 的开销中位数、MAD 和有效配对数。两组沿用相同的轮内公式，每轮均以关闭侧为参考。按记录的配置分组并在参考组有数据时比较的做法参考了 Go benchstat 的实现。[分组实现](https://github.com/golang/perf/blob/4febdb082b2ce2a0f9f6f496698aa5a2273279b8/cmd/benchstat/internal/benchtab/builder.go#L79-L103) · [参考组匹配](https://github.com/golang/perf/blob/4febdb082b2ce2a0f9f6f496698aa5a2273279b8/cmd/benchstat/internal/benchtab/builder.go#L192-L205)
+
+`order_comparison.<指标>.<字段>.on_first_minus_off_first` 等于先开组中位数减先关组中位数。`overhead_percent` 的组间差值用百分点，`delta` 的组间差值沿用 token/s 或 ms。两组有效配对数可以不同。`opposite_sign` 为真表示两个中位数一正一负，任一为零时为假。任一组缺少该指标的有效值，或两组运行身份不一致时，组间差值和符号判断均为 `null`，`reason` 给出原因。组内身份一致的统计仍可查看。顺序差值描述这批试次中观测到的差异。
+
+三轮离线样本中，baseline 的第 1 轮开启后变慢，第 2 轮开启后变快，第 3 轮两侧相同。先关组有 2 个有效配对，先开组有 1 个。手算相对开销如下。
+
+| baseline 指标 | 先关组中位数 | 先开组中位数 | 先开减先关（百分点） |
+| --- | ---: | ---: | ---: |
+| 完成请求吞吐 | +37.5% | −300% | −337.5 |
+| 提交事件吞吐 | +20% | −66.67% | −86.67 |
+| 服务端 TTFT P50 | +50% | −50% | −100 |
+| 服务端 TTFT P95 | +16.67% | −25% | −41.67 |
+
+DFlash 移除先开组唯一一轮，两组分别保留先关 2/2、先开 0/1，组间差值未知。MTP 的先开组仍有 1 个完整配对，但关闭侧的完成吞吐为零，且窗口内缺少 TTFT 样本。该组的完成吞吐相对开销和 TTFT 开销均无有效值，完成吞吐原单位差值仍可比较，先开减先关为 +100 token/s。复验命令为 `python -m pytest -q tests/test_service_trace.py -k nsys_repetitions`。
+
 ### 实采计划示例
 
 按实际设备预算、拓扑、版本和预注册负载替换示例值，再运行采集。时间字段均为纳秒。每项请求提供已经由固定 tokenizer 生成的输入 token ID，示例 token 仅用于展示格式。 `warmup_runs` 和 `warmup_timeout_ns` 可省略，默认 1 次和 300 秒。
