@@ -675,6 +675,24 @@ def test_nsys_partial_capture_cannot_qualify_from_surviving_evidence(nsys_replay
     assert not result["comparison_eligibility"]["eligible"]
 
 
+def _fixture_nsys_command(args, replay):
+    assert args[0] == "nsys"
+    if args[1] == "--version":
+        return subprocess.CompletedProcess(args, 0, stdout="Nsight Systems (fixture)\n")
+    output = Path(args[args.index("-o") + 1])
+    if args[1] == "profile":
+        assert "--trace=cuda,nvtx" in args and "--cuda-graph-trace=node" in args
+        method, spool, flag = args[-3:]
+        assert method == output.parent.name and flag == "--nsys"
+        shutil.copyfile(replay / method / "server.json", spool)
+        output.with_suffix(".nsys-rep").write_bytes(b"fixture")
+    else:
+        assert args[1] == "export" and "--type=sqlite" in args
+        assert Path(args[-1]).read_bytes() == b"fixture"
+        shutil.copyfile(replay / output.parent.name / "profile.sqlite", output)
+    return subprocess.CompletedProcess(args, 0)
+
+
 def test_cli_profiles_each_method_and_replays_without_nsys(nsys_replay, tmp_path, monkeypatch, capsys):
     from simverse.cli import main
 
@@ -683,22 +701,8 @@ def test_cli_profiles_each_method_and_replays_without_nsys(nsys_replay, tmp_path
     calls = []
 
     def fake_nsys(args, **kwargs):
-        assert args[0] == "nsys"
         calls.append(args)
-        if args[1] == "--version":
-            return subprocess.CompletedProcess(args, 0, stdout="Nsight Systems (fixture)\n")
-        output = Path(args[args.index("-o") + 1])
-        if args[1] == "profile":
-            assert "--trace=cuda,nvtx" in args and "--cuda-graph-trace=node" in args
-            method, spool, flag = args[-3:]
-            assert method == output.parent.name and flag == "--nsys"
-            shutil.copyfile(replay / method / "server.json", spool)
-            output.with_suffix(".nsys-rep").write_bytes(b"fixture")
-        else:
-            assert args[1] == "export" and "--type=sqlite" in args
-            assert Path(args[-1]).read_bytes() == b"fixture"
-            shutil.copyfile(replay / output.parent.name / "profile.sqlite", output)
-        return subprocess.CompletedProcess(args, 0)
+        return _fixture_nsys_command(args, replay)
 
     monkeypatch.setattr(subprocess, "run", fake_nsys)
     main(["collect-service-trace", str(plan), str(captured), "--nsys"])
@@ -726,6 +730,191 @@ def test_cli_profiles_each_method_and_replays_without_nsys(nsys_replay, tmp_path
     assert "profile.sqlite" in incomplete["manifest"]["nsys_import"]["reason"]
     assert incomplete["stage_reconciliation"]["attribution"]["unattributed_ns"] is None
     assert not replayed["comparison_eligibility"]["pairs"]["mtp"]["eligible"]
+
+
+@pytest.fixture
+def nsys_pair_replay(nsys_replay, tmp_path):
+    plan, profiled = nsys_replay
+    replay = tmp_path / "switch-trials"
+    on = replay / "on"
+    off = replay / "off"
+    shutil.copytree(profiled, on)
+    shutil.copytree(profiled, off, ignore=shutil.ignore_patterns("profile.sqlite"))
+
+    def disable(raw):
+        raw["nsys_enabled"] = False
+        del raw["nsys"]
+        for rank in raw["rank_observations"]:
+            del rank["nsys_stages"]
+
+    def enable(raw):
+        raw["nsys_enabled"] = True
+        raw["runtime"]["nsys"] = {"version": "fixture", "options": ["--trace=cuda,nvtx"]}
+
+    def delay(raw):
+        # B finishes at the excluded right boundary; C's TTFT increases to 8 ms.
+        b, c = raw["requests"][1:3]
+        for request, stage, stop in ((b, "decode", 50_000_000), (c, "prefill", 20_000_000)):
+            request["terminal_ns"] = request["chunks"][-1]["time_ns"] = stop
+            request["phase_spans"][stage]["end_ns"] = stop
+
+    for method in METHODS:
+        _edit_capture(off, method, disable)
+        _edit_capture(on, method, enable)
+    _edit_capture(on, "baseline", delay)
+    _edit_capture(off, "dflash_v1", delay)
+    return plan, replay
+
+
+def test_nsys_pair_reduces_each_switch_trial_from_its_own_trace(nsys_pair_replay, tmp_path, monkeypatch, capsys):
+    from simverse.cli import main
+
+    plan, replay = nsys_pair_replay
+    out = tmp_path / "overhead"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("offline replay launched a process"))
+    main(["collect-service-trace", str(plan), str(out), "--nsys-pair", "--replay", str(replay)])
+    result = json.loads(capsys.readouterr().out)
+    assert result == json.loads((out / "profiler_overhead.json").read_text(encoding="utf-8"))
+    # Completed tokens, event tokens, TTFT P50 and TTFT P95 in this 40 ms window.
+    # Original: B and C complete (4 tokens); delayed: only C completes (1 token).
+    original = (100, 125, 4, 6)
+    delayed = (25, 75, 8, 8)
+    metric_names = ("completed_token_per_s", "event_token_per_s", "ttft_p50_ms", "ttft_p95_ms")
+    for method, off_values, on_values, counts in (
+        ("baseline", original, delayed, (2, 1)),
+        ("dflash_v1", delayed, original, (1, 2)),
+        ("mtp", original, original, (2, 2)),
+    ):
+        pair = result["pairs"][method]
+        assert pair["paired"] and not pair["hardware_eligible"]
+        assert pair["sample_counts"] == dict(zip(("off", "on"), counts))
+        for arm in ("off", "on"):
+            reference = pair["traces"][arm]
+            summary = summarize_request_trace(out / reference["path"])
+            assert reference["trace_sha256"] == summary["trace_sha256"]
+            assert reference["source_kind"] == summary["manifest"]["source_kind"] == "synthetic"
+            assert reference["profiler_state"] == arm
+            assert summary["ttft"]["sample_count"] == pair["sample_counts"][arm]
+        for index, name in enumerate(metric_names):
+            off_value, on_value = off_values[index], on_values[index]
+            metric = pair["metrics"][name]
+            assert (metric["off"], metric["on"], metric["delta"]) == (off_value, on_value, on_value - off_value)
+            direction = -1 if name.endswith("per_s") else 1
+            assert metric["overhead_percent"] == pytest.approx(direction * 100 * (on_value - off_value) / off_value)
+            assert metric["reason"] is None
+
+
+def test_nsys_pair_preserves_arms_and_declines_mismatched_evidence(nsys_pair_replay, tmp_path):
+    plan, replay = nsys_pair_replay
+    # Swapping in the off record leaves the folder named "on".
+    shutil.copyfile(replay / "off" / "baseline" / "server.json", replay / "on" / "baseline" / "server.json")
+    (replay / "on" / "baseline" / "profile.sqlite").unlink()
+    (replay / "off" / "mtp" / "server.json").unlink()
+
+    def mismatch(raw):
+        raw["runtime"]["driver"] = "different"
+        raw["warmup_runs"] = 2
+        b = raw["requests"][1]
+        b["arrival_ns"] += 1
+        b["phase_spans"]["prefill"]["start_ns"] += 1
+        b["stop_reason"] = "different"
+
+    _edit_capture(replay / "on", "dflash_v1", mismatch)
+    result = collect_service_traces(plan, tmp_path / "mismatched", replay, nsys_pair=True)
+    for pair in result["pairs"].values():
+        assert not pair["paired"]
+        for metric in pair["metrics"].values():
+            assert metric["delta"] is None and metric["overhead_percent"] is None and metric["reason"]
+    dflash = result["pairs"]["dflash_v1"]
+    for check in ("source_and_runtime", "warmup_runs", "arrival_alignment", "output_consistency"):
+        assert dflash["checks"][check]
+    assert dflash["max_arrival_delta_ns"] == 1 and dflash["output_mismatches"] == ["B"]
+    assert dflash["metrics"]["completed_token_per_s"]["on"] == 100
+    mtp = result["pairs"]["mtp"]
+    assert "off" in mtp["missing"] and mtp["traces"]["off"] is None
+    assert mtp["metrics"]["completed_token_per_s"]["off"] is None
+    assert mtp["metrics"]["completed_token_per_s"]["on"] == 100
+
+
+def test_nsys_pair_uses_profiler_evidence_independently_of_stage_coverage(nsys_pair_replay, tmp_path):
+    plan, replay = nsys_pair_replay
+    on = replay / "on"
+    (on / "baseline" / "profile.sqlite").unlink()
+    mtp_profile = on / "mtp" / "profile.sqlite"
+    with closing(sqlite3.connect(mtp_profile)) as db, db:
+        db.execute("DELETE FROM NVTX_EVENTS WHERE text LIKE '%:anchor:%'")
+    # The capture's hash still identifies this export even when its clocks cannot align.
+    profile_hash = "sha256:" + hashlib.sha256(mtp_profile.read_bytes()).hexdigest()
+    _edit_capture(on, "mtp", lambda raw: raw["nsys"].update(sqlite_sha256=profile_hash))
+    _edit_capture(on, "dflash_v1", lambda raw: raw.update(plan_sha256="sha256:" + "0" * 64))
+    out = tmp_path / "profile-evidence"
+    pairs = collect_service_traces(plan, out, replay, nsys_pair=True)["pairs"]
+    assert pairs["baseline"]["checks"]["profiler_state"]
+    completed = pairs["baseline"]["metrics"]["completed_token_per_s"]
+    assert completed["on"] == 25 and completed["delta"] is None
+    assert pairs["dflash_v1"]["missing"]["on"] and not pairs["dflash_v1"]["paired"]
+    assert pairs["mtp"]["paired"] and pairs["mtp"]["metrics"]["ttft_p95_ms"]["delta"] == 0
+    summary = summarize_request_trace(out / pairs["mtp"]["traces"]["on"]["path"])
+    assert summary["stage_reconciliation"]["attribution"]["unattributed_ns"] is None
+
+
+def test_nsys_pair_zero_reference_and_missing_ttft_keep_throughput(nsys_pair_replay, tmp_path):
+    plan, replay = nsys_pair_replay
+
+    def finish_at_boundary(raw):
+        for request in raw["requests"][1:3]:
+            request["terminal_ns"] = request["chunks"][-1]["time_ns"] = 50_000_000
+            stage = "decode" if request["request_id"] == "B" else "prefill"
+            request["phase_spans"][stage]["end_ns"] = 50_000_000
+
+    _edit_capture(replay / "off", "baseline", finish_at_boundary)
+    pairs = collect_service_traces(plan, tmp_path / "partial-metrics", replay, nsys_pair=True)["pairs"]
+    baseline = pairs["baseline"]
+    assert baseline["paired"] and baseline["sample_counts"] == {"off": 0, "on": 1}
+    completed = baseline["metrics"]["completed_token_per_s"]
+    assert (completed["off"], completed["on"], completed["delta"]) == (0, 25, 25)
+    assert completed["overhead_percent"] is None and completed["reason"]
+    assert baseline["metrics"]["event_token_per_s"]["overhead_percent"] == pytest.approx(-50)
+    for name in ("ttft_p50_ms", "ttft_p95_ms"):
+        ttft = baseline["metrics"][name]
+        assert ttft["off"] is None and ttft["on"] == 8
+        assert ttft["delta"] is None and ttft["overhead_percent"] is None and ttft["reason"]
+    assert pairs["mtp"]["paired"] and pairs["dflash_v1"]["paired"]
+
+
+def test_nsys_pair_collects_six_workers_and_records_one_failure(nsys_pair_replay, tmp_path, monkeypatch, capsys):
+    from simverse.cli import main
+
+    plan, replay = nsys_pair_replay
+    out = tmp_path / "six-workers"
+    workers = []
+
+    def run(args, **kwargs):
+        if args[0] == sys.executable:
+            assert args[:3] == [sys.executable, "-m", "simverse.execute.service_trace_vllm"]
+            method, spool = args[-2:]
+            workers.append(("off", method))
+            shutil.copyfile(replay / "off" / method / "server.json", spool)
+            return subprocess.CompletedProcess(args, 0)
+        if args[1] == "profile":
+            method = args[-3]
+            workers.append(("on", method))
+            if method == "baseline":
+                return subprocess.CompletedProcess(args, 7)
+        return _fixture_nsys_command(args, replay / "on")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SystemExit) as failure:
+        main(["collect-service-trace", str(plan), str(out), "--nsys-pair"])
+    assert failure.value.code == 2
+    assert sorted(workers) == sorted((arm, method) for method in METHODS for arm in ("off", "on"))
+    result = json.loads((out / "profiler_overhead.json").read_text(encoding="utf-8"))
+    assert result == json.loads(capsys.readouterr().out)
+    baseline = result["pairs"]["baseline"]
+    assert not baseline["paired"] and "7" in baseline["missing"]["on"]
+    assert baseline["traces"]["on"] is None and baseline["metrics"]["completed_token_per_s"]["off"] == 100
+    for method in ("dflash_v1", "mtp"):
+        assert result["pairs"][method]["paired"]
 
 
 def test_cross_clock_attribution_keeps_local_busy_but_not_residual(matched_attribution, tmp_path):

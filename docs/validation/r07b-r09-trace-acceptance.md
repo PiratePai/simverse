@@ -116,6 +116,29 @@ worker 用 NVTX 范围标记 rank、批次和阶段。固定提交的 vLLM 在 e
 
 复验命令为 `python -m pytest -q tests/test_service_trace.py -k nsys`。三路合成样本中，GPU 在发起调用后异步执行。对齐后裁剪到 40 ms 观测窗，区间并集为 25 ms，未归属时长为 15 ms，完成请求吞吐为 100 token/s。真实部署的阶段残差和 profiler 开销仍须在匹配硬件上复验。
 
+### Nsight 开关配对与开销
+
+每种方法按「关闭、开启」顺序在两个独立的服务进程中运行同一份计划，一次命令共启动六个试次。两侧保留该方法原有的预热、轮内计时和显存采集。开启侧额外启用 Nsight 的 CUDA/NVTX 跟踪、阶段标记与时钟锚点。记录的吞吐和 TTFT 反映服务窗口内开启这套采集的影响，SQLite 导出发生在服务进程退出后。[NVIDIA CUDA Graph 跟踪与运行开销](https://docs.nvidia.com/nsight-systems/UserGuide/)
+
+```bash
+python -m simverse.cli collect-service-trace plan.json paired --nsys-pair
+python -m simverse.cli collect-service-trace plan.json replayed --nsys-pair --replay paired
+python -m simverse.cli trace-summary replayed/on/dflash_v1/trace.json
+```
+
+每次运行使用新目录。`off/<方法>/` 和 `on/<方法>/` 分别保留原始记录、轨迹和摘要。顶层 `profiler_overhead.json` 按方法列出两侧轨迹路径、SHA256、采集来源、开关证据和配对结果。重放重新读取原始服务记录和 SQLite，复用 `trace-summary` 的归约结果。新采集在 `server.json` 写入 `nsys_enabled`。旧版关闭侧实采记录可用原始 worker 命令识别。开启侧由本次采集绑定的 SQLite 哈希或匹配的 NVTX 锚点识别，整窗阶段残差可独立保持未知。
+
+配对核对计划、模型与投机配置、来源、设备和运行时、预热次数、服务时钟和观测窗。每个请求的输入、实际到达偏差、输出 token、终止状态和停止原因也须通过核对。开启侧独有的 `runtime.nsys` 保存 profiler 版本和参数。采集或校验失败时，`missing` 记录对应试次，其他方法继续执行。有记录但配对条件不满足时，`checks` 说明原因，单侧指标仍可查看。实采命令写出报告后，只要有方法未配对就返回退出码 2。
+
+| 指标 | 原单位差值 `delta` | 相对开销 `overhead_percent` |
+| --- | --- | --- |
+| 窗口内完成请求吞吐、提交事件吞吐（token/s） | 开启值 − 关闭值 | (关闭值 − 开启值) / 关闭值 × 100 |
+| 服务端 TTFT P50、P95（ms） | 开启值 − 关闭值 | (开启值 − 关闭值) / 关闭值 × 100 |
+
+正开销表示吞吐下降或 TTFT 增长。关闭值为零时只保留原单位差值。某侧缺失 TTFT 样本时，两项 TTFT 差值保持未知，可用吞吐继续比较。`sample_counts` 给出两侧各自窗口内成功完成的请求数；请求跨窗会改变 TTFT 分位数的样本组成。每次报告对应一次固定顺序的对照，独立重复可使用同一份计划及新的输出目录。相对变化以对照值为分母的口径参考了 Google Benchmark v1.9.4 的源码和回归样本。[比较实现](https://github.com/google/benchmark/blob/eddb0241389718a23a42db6af5f0164b6e0139af/tools/gbench/report.py#L80-L88) · [测试样本](https://github.com/google/benchmark/blob/eddb0241389718a23a42db6af5f0164b6e0139af/tools/gbench/report.py#L457-L478)
+
+离线验收复用 A–E 的成组提交轨迹。将 B 的末组移到右边界 50 ms、C 的唯一提交移到 20 ms 后，成功完成的样本从 B、C 变为仅 C。baseline 关闭和开启侧的完成吞吐分别为 100 和 25 token/s，提交事件吞吐为 125 和 75 token/s，TTFT P50 为 4 和 8 ms，P95 为 6 和 8 ms。DFlash 将两组时序互换以验证负开销，MTP 两侧相同以验证零开销。复验命令为 `python -m pytest -q tests/test_service_trace.py -k nsys_pair`。
+
 ### 实采计划示例
 
 按实际设备预算、拓扑、版本和预注册负载替换示例值，再运行采集。时间字段均为纳秒。每项请求提供已经由固定 tokenizer 生成的输入 token ID，示例 token 仅用于展示格式。 `warmup_runs` 和 `warmup_timeout_ns` 可省略，默认 1 次和 300 秒。
