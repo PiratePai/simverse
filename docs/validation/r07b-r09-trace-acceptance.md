@@ -118,7 +118,7 @@ worker 用 NVTX 范围标记 rank、批次和阶段。固定提交的 vLLM 在 e
 
 ### Nsight 开关配对与开销
 
-每种方法按「关闭、开启」顺序在两个独立的服务进程中运行同一份计划，一次命令共启动六个试次。两侧保留该方法原有的预热、轮内计时和显存采集。开启侧额外启用 Nsight 的 CUDA/NVTX 跟踪、阶段标记与时钟锚点。记录的吞吐和 TTFT 反映服务窗口内开启这套采集的影响，SQLite 导出发生在服务进程退出后。[NVIDIA CUDA Graph 跟踪与运行开销](https://docs.nvidia.com/nsight-systems/UserGuide/)
+默认每种方法按「关闭、开启」顺序在两个独立的服务进程中运行同一份计划，一轮共六个试次。两侧保留该方法原有的预热、轮内计时和显存采集。开启侧额外启用 Nsight 的 CUDA/NVTX 跟踪、阶段标记与时钟锚点。记录的吞吐和 TTFT 反映服务窗口内开启这套采集的影响，SQLite 导出发生在服务进程退出后。[NVIDIA CUDA Graph 跟踪与运行开销](https://docs.nvidia.com/nsight-systems/UserGuide/)
 
 ```bash
 python -m simverse.cli collect-service-trace plan.json paired --nsys-pair
@@ -135,9 +135,26 @@ python -m simverse.cli trace-summary replayed/on/dflash_v1/trace.json
 | 窗口内完成请求吞吐、提交事件吞吐（token/s） | 开启值 − 关闭值 | (关闭值 − 开启值) / 关闭值 × 100 |
 | 服务端 TTFT P50、P95（ms） | 开启值 − 关闭值 | (开启值 − 关闭值) / 关闭值 × 100 |
 
-正开销表示吞吐下降或 TTFT 增长。关闭值为零时只保留原单位差值。某侧缺失 TTFT 样本时，两项 TTFT 差值保持未知，可用吞吐继续比较。`sample_counts` 给出两侧各自窗口内成功完成的请求数；请求跨窗会改变 TTFT 分位数的样本组成。每次报告对应一次固定顺序的对照，独立重复可使用同一份计划及新的输出目录。相对变化以对照值为分母的口径参考了 Google Benchmark v1.9.4 的源码和回归样本。[比较实现](https://github.com/google/benchmark/blob/eddb0241389718a23a42db6af5f0164b6e0139af/tools/gbench/report.py#L80-L88) · [测试样本](https://github.com/google/benchmark/blob/eddb0241389718a23a42db6af5f0164b6e0139af/tools/gbench/report.py#L457-L478)
+正开销表示吞吐下降或 TTFT 增长。关闭值为零时只保留原单位差值。某侧缺失 TTFT 样本时，两项 TTFT 差值保持未知，可用吞吐继续比较。`sample_counts` 给出两侧各自窗口内成功完成的请求数。请求跨窗会改变 TTFT 分位数的样本组成。相对变化以对照值为分母的口径参考了 Google Benchmark v1.9.4 的源码和回归样本。[比较实现](https://github.com/google/benchmark/blob/eddb0241389718a23a42db6af5f0164b6e0139af/tools/gbench/report.py#L80-L88) · [测试样本](https://github.com/google/benchmark/blob/eddb0241389718a23a42db6af5f0164b6e0139af/tools/gbench/report.py#L457-L478)
 
 离线验收复用 A–E 的成组提交轨迹。将 B 的末组移到右边界 50 ms、C 的唯一提交移到 20 ms 后，成功完成的样本从 B、C 变为仅 C。baseline 关闭和开启侧的完成吞吐分别为 100 和 25 token/s，提交事件吞吐为 125 和 75 token/s，TTFT P50 为 4 和 8 ms，P95 为 6 和 8 ms。DFlash 将两组时序互换以验证负开销，MTP 两侧相同以验证零开销。复验命令为 `python -m pytest -q tests/test_service_trace.py -k nsys_pair`。
+
+### 多轮独立重复
+
+`--repetitions N` 指定每种方法的配对轮数。以下命令在匹配硬件上启动 18 个独立服务进程，每个进程执行相同的计划和预热。每轮依次运行 baseline、DFlash、MTP，每种方法在奇数轮先关闭后开启 Nsight，偶数轮先开启后关闭。这样每两轮内两侧各先运行一次。独立进程与交错测量的设计参考了 pyperf 2.11.0 和 Google Benchmark v1.9.4。[pyperf 进程启动](https://github.com/psf/pyperf/blob/bb4d86e667d207d3236765a4009e7c11dd428508/pyperf/_manager.py#L86-L109) · [Google Benchmark 轮次编排](https://github.com/google/benchmark/blob/eddb0241389718a23a42db6af5f0164b6e0139af/src/benchmark.cc#L465-L485)
+
+```bash
+python -m simverse.cli collect-service-trace plan.json series --nsys-pair --repetitions 3
+python -m simverse.cli collect-service-trace series/plan.json replayed --nsys-pair --replay series
+```
+
+`profiler_schedule.json` 登记计划 SHA256、采集系列 ID 和预定轮数。每侧原始记录在 `repeat-001/{off,on}/<方法>/` 等目录中保存轮次、执行位置与独立试次 ID。重放读取原始记录及开启侧 SQLite，校验开关状态、执行位置和 ID。缺少一侧时，该轮保留可用侧的指标和缺失原因。整轮缺失仍计入预定轮数。重复占用有效位置的试次 ID 或开启侧采集 ID 会使涉及的配对失效。
+
+`profiler_overhead.json` 的 `rounds` 保留每轮的开关顺序、轨迹、窗口样本数和带符号差值。`aggregate` 按方法报告预定配对数、有效配对数和具备硬件比较资格的配对数。同一方法跨轮汇总要求采集系列、来源、运行时及 profiler 配置、窗口、预热和请求输出一致。每项指标分别统计原单位差值和相对开销的有效数。每个有效配对权重相同，TTFT P50/P95 先由各试次的 `trace-summary` 归约，再计算轮内开销。
+
+波动采用中位绝对偏差（MAD），即各轮开销与开销中位数之差的绝对值的中位数。吞吐差值用 token/s，TTFT 差值用 ms，相对开销的 MAD 用百分点。一个有效值可以给出中位数，MAD 保持未知。零个有效值时两者均为未知，并附原因。[pyperf 的 MAD 实现](https://github.com/psf/pyperf/blob/bb4d86e667d207d3236765a4009e7c11dd428508/pyperf/_utils.py#L383-L388)
+
+三轮离线样本复用上文的请求 B、C，按每轮各侧的半开窗口分别归约。baseline 的完成吞吐开销为 +75%、0%、−300%，中位数为 0%，MAD 为 75 个百分点。TTFT P50 和 P95 开销的中位数均为 0%，MAD 分别为 50 和 25 个百分点。DFlash 的第 2、3 轮各缺相反的一侧，有效配对数为 1。MTP 有 3 个完整配对，其中一轮关闭侧的完成吞吐为零，完成吞吐相对开销只有 2 个有效值，中位数为 37.5%，MAD 为 37.5 个百分点。复验命令为 `python -m pytest -q tests/test_service_trace.py -k nsys_repetitions`。
 
 ### 实采计划示例
 

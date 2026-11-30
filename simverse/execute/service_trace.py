@@ -7,12 +7,15 @@ import shlex
 import shutil
 import subprocess
 import sys
+import uuid
 from collections import Counter
 from pathlib import Path
 
 from ..contracts import digest
 from .request_trace import METHODS, _finite_float, _unique_object, raw_file_sha256, summarize_request_trace
-from .service_comparison import compare_modes, compare_profiler_pair, comparison_metrics, memory_coverage
+from .service_comparison import (aggregate_profiler_repetitions, compare_modes, compare_profiler_pair,
+                                 comparison_metrics, memory_coverage)
+from .service_repetitions import profiler_schedule, validate_repetition_trials
 from .trace_fields import _integer, _list, _object, _text, _tokens
 
 VLLM_REVISION = "11aa1369e297f67bc4dc26e119d10830f39956c6"
@@ -179,7 +182,7 @@ def _profiler_state(capture, manifest):
     return None
 
 
-def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir, arm=None):
+def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir, arm=None, repetition=None):
     capture = _object(_json(server_raw), "server")
     if capture.get("method") != mode or capture.get("plan_sha256") != _sha(plan_raw):
         raise ValueError(f"{mode} 的原始记录与计划或方法不匹配")
@@ -283,6 +286,9 @@ def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir, arm=N
     if arm is not None:
         trace["manifest"]["run_id"] += f":{arm}"
         trace["manifest"]["profiler_state"] = _profiler_state(capture, trace["manifest"])
+    if repetition is not None:
+        trace["manifest"]["run_id"] += f":repeat-{repetition:03d}"
+        trace["manifest"]["profiler_trial"] = capture.get("profiler_trial")
     if "stage_attribution" in evidence:
         trace["stage_attribution"] = _object(evidence["stage_attribution"], "server.stage_attribution")
         spans.extend(_list(evidence.get("stage_spans", []), "server.stage_spans"))
@@ -317,10 +323,13 @@ def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir, arm=N
     if arm is not None:
         result.update(profiler_state=trace["manifest"]["profiler_state"], trace_sha256=summary["trace_sha256"],
                       ttft_sample_count=summary["ttft"]["sample_count"], warmup_runs=capture.get("warmup_runs"))
+    if repetition is not None:
+        result["profiler_trial"] = capture.get("profiler_trial")
+        result["nsys_capture_id"] = summary["manifest"].get("nsys_import", {}).get("capture_id")
     return result, outputs
 
 
-def _capture_mode(plan_path, method, directory, nsys_version):
+def _capture_mode(plan_path, method, directory, nsys_version, trial_slot=None):
     spool = directory / "captured.json"
     log_path = directory / "backend.log"
     command = [sys.executable, "-m", "simverse.execute.service_trace_vllm", str(plan_path), method, str(spool)]
@@ -340,6 +349,8 @@ def _capture_mode(plan_path, method, directory, nsys_version):
                 raise ValueError(f"{method} 的 {args[0]} 退出码 {result.returncode}，详见 {log_path}")
     capture = _json(spool.read_bytes())
     capture["nsys_enabled"] = nsys_version is not None
+    if trial_slot is not None:
+        capture["profiler_trial"] = trial_slot
     if nsys_version:
         capture["runtime"]["nsys"] = {"version": nsys_version, "options": options}
         capture["nsys"]["commands"] = commands
@@ -355,8 +366,7 @@ def _nsys_version():
     return version.stdout.strip()
 
 
-def _collect_trial(plan, raw, output, replay, method, nsys_version, arm=None):
-    relative = Path(arm, method) if arm else Path(method)
+def _collect_trial(plan, raw, output, replay, method, nsys_version, relative, arm=None, trial_slot=None):
     directory = output / relative
     source_dir = directory if replay is None else replay / relative
     if replay is not None:
@@ -366,64 +376,106 @@ def _collect_trial(plan, raw, output, replay, method, nsys_version, arm=None):
             return None, None
     directory.mkdir(parents=True)
     if replay is None:
-        spool = _capture_mode(output / "plan.json", method, directory, nsys_version)
+        spool = _capture_mode(output / "plan.json", method, directory, nsys_version, trial_slot)
         server_raw = spool.read_bytes()
-    result = _package_mode(plan, raw, method, directory, server_raw, source_dir, arm)
+    repetition = trial_slot["repetition"] if trial_slot is not None else None
+    result = _package_mode(plan, raw, method, directory, server_raw, source_dir, arm, repetition)
     if replay is None:
         spool.unlink()
     return result
 
 
-def _profiler_pairs(plan, raw, output, replay):
+def _profiler_round(plan, raw, output, replay, version, version_error, schedule, repetition, order):
+    repeated = schedule["repetitions"] > 1
+    prefix = Path(f"repeat-{repetition:03d}") if repeated else Path()
+    pairs = {}
+    for method in METHODS:
+        trials, sequences, traces, missing = {}, {}, {}, {}
+        for position, arm in enumerate(order, 1):
+            relative = prefix / arm / method
+            trial, outputs = None, None
+            if arm == "on" and version_error:
+                missing[arm] = version_error
+            else:
+                slot = None
+                if repeated:
+                    slot = {"series_id": schedule["series_id"], "repetition": repetition, "position": position}
+                    if replay is None:
+                        slot["trial_id"] = uuid.uuid4().hex
+                try:
+                    trial, outputs = _collect_trial(plan, raw, output, replay, method,
+                                                    version if arm == "on" else None, relative, arm, slot)
+                    if trial is None:
+                        missing[arm] = "缺少原始 server.json"
+                except (OSError, ValueError) as exc:
+                    missing[arm] = str(exc)
+            trials[arm], sequences[arm] = trial, outputs
+            traces[arm] = None
+            if trial is not None:
+                ref = {"path": (relative / "trace.json").as_posix(), "trace_sha256": trial["trace_sha256"],
+                       "source_kind": trial["source_kind"], "profiler_state": trial["profiler_state"]}
+                if repeated:
+                    ref.update(profiler_trial=trial["profiler_trial"], nsys_capture_id=trial["nsys_capture_id"])
+                traces[arm] = ref
+        pair = compare_profiler_pair(plan, trials["off"], trials["on"], sequences["off"], sequences["on"], missing)
+        if repeated and pair["paired"]:
+            off, on = trials["off"], trials["on"]
+            stamp = off["profiler_trial"]
+            pair["series_identity"] = digest({
+                "series_id": stamp.get("series_id") if isinstance(stamp, dict) else None,
+                "source_kind": off["source_kind"], "runtime": on["runtime"], "window": off["window"],
+                "warmup_runs": off["warmup_runs"],
+                "outputs": {rid: outcome for rid, (_, outcome) in sequences["off"].items()},
+            })
+        pairs[method] = {**pair, "traces": traces}
+    return pairs
+
+
+def _profiler_pairs(plan, raw, output, replay, schedule):
     version, version_error = None, None
     if replay is None:
         try:
             version = _nsys_version()
         except (OSError, ValueError) as exc:
             version_error = str(exc)
-    pairs = {}
-    for method in METHODS:
-        trials, sequences, traces, missing = {}, {}, {}, {}
-        for arm in ("off", "on"):
-            trial, outputs = None, None
-            if arm == "on" and version_error:
-                missing[arm] = version_error
-            else:
-                try:
-                    trial, outputs = _collect_trial(plan, raw, output, replay, method,
-                                                    version if arm == "on" else None, arm)
-                    if trial is None:
-                        missing[arm] = "缺少原始 server.json"
-                except (OSError, ValueError) as exc:
-                    missing[arm] = str(exc)
-            trials[arm], sequences[arm] = trial, outputs
-            traces[arm] = None if trial is None else {
-                "path": f"{arm}/{method}/trace.json", "trace_sha256": trial["trace_sha256"],
-                "source_kind": trial["source_kind"], "profiler_state": trial["profiler_state"],
-            }
-        pair = compare_profiler_pair(plan, trials["off"], trials["on"], sequences["off"], sequences["on"], missing)
-        pairs[method] = {**pair, "traces": traces}
-    result = {"run_id": plan["run_id"], "plan_sha256": _sha(raw), "pairs": pairs}
+    count = schedule["repetitions"]
+    if count > 1:
+        _save(output / "profiler_schedule.json", schedule)
+    rounds = []
+    for repetition in range(1, count + 1):
+        order = ["off", "on"] if repetition % 2 else ["on", "off"]
+        pairs = _profiler_round(plan, raw, output, replay, version, version_error, schedule, repetition, order)
+        rounds.append({"repetition": repetition, "arm_order": order, "pairs": pairs})
+    result = {"run_id": plan["run_id"], "plan_sha256": schedule["plan_sha256"]}
+    if count == 1:
+        result["pairs"] = rounds[0]["pairs"]
+    else:
+        validate_repetition_trials(rounds, schedule)
+        result.update(repetitions=count, rounds=rounds, aggregate=aggregate_profiler_repetitions(rounds))
     _save(output / "profiler_overhead.json", result)
     return result
 
 
-def collect_service_traces(plan_path: Path, output: Path, replay: Path | None = None, *, nsys=False, nsys_pair=False):
+def collect_service_traces(plan_path: Path, output: Path, replay: Path | None = None, *, nsys=False,
+                           nsys_pair=False, repetitions=None):
     plan, raw = read_plan(plan_path)
     if nsys and nsys_pair:
         raise ValueError("--nsys 与 --nsys-pair 不能同时使用")
     if nsys and replay is not None:
         raise ValueError("--nsys 用于实采，离线重放使用 --replay")
+    if repetitions is not None and not nsys_pair:
+        raise ValueError("--repetitions 须与 --nsys-pair 一起使用")
     if replay is not None and not replay.is_dir():
         raise ValueError(f"重放目录不存在：{replay}")
     nsys_version = _nsys_version() if nsys else None
+    schedule = profiler_schedule(_sha(raw), replay, repetitions) if nsys_pair else None
     output.mkdir(parents=True, exist_ok=False)
     (output / "plan.json").write_bytes(raw)
     if nsys_pair:
-        return _profiler_pairs(plan, raw, output, replay)
+        return _profiler_pairs(plan, raw, output, replay, schedule)
     modes, output_sequences, missing_modes = {}, {}, {}
     for method in METHODS:
-        trial, sequences = _collect_trial(plan, raw, output, replay, method, nsys_version)
+        trial, sequences = _collect_trial(plan, raw, output, replay, method, nsys_version, Path(method))
         if trial is None:
             missing_modes[method] = "缺少原始 server.json"
             continue
