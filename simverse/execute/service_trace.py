@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from ..contracts import digest
 from .request_trace import METHODS, _finite_float, _unique_object, raw_file_sha256, summarize_request_trace
-from .service_comparison import compare_modes, comparison_metrics, memory_coverage
+from .service_comparison import compare_modes, compare_profiler_pair, comparison_metrics, memory_coverage
 from .trace_fields import _integer, _list, _object, _text, _tokens
 
 VLLM_REVISION = "11aa1369e297f67bc4dc26e119d10830f39956c6"
@@ -150,7 +151,35 @@ def _stage_evidence(capture, source_dir, directory, manifest, window):
     return evidence
 
 
-def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir):
+def _profiler_state(capture, manifest):
+    """Identify the recording from its evidence, independently of the requested arm."""
+    enabled = capture.get("nsys_enabled")
+    if "nsys_enabled" in capture and type(enabled) is not bool:
+        return None
+    imported = manifest.get("nsys_import")
+    if imported is not None or "nsys" in capture["runtime"]:
+        if enabled is False or not imported or not imported.get("capture_id"):
+            return None
+        # A hash-bound export or an independently witnessed mark ties SQLite to
+        # this process. Stage completeness is a separate question.
+        if capture["nsys"].get("sqlite_sha256") or imported["clock"]["anchors"]:
+            return "on"
+        return None
+    command = capture.get("command")
+    args = shlex.split(command) if isinstance(command, str) else []
+    ranks = _list(capture.get("rank_observations", []), "server.rank_observations")
+    if "--nsys" in args or any("nsys_stages" in _object(row, "rank_observations") for row in ranks):
+        return None
+    if enabled is False:
+        return "off"
+    # Older unprofiled captures recorded the exact vLLM worker command.
+    if (enabled is None and capture["source_kind"] == "captured" and len(args) == 6
+            and args[1:3] == ["-m", "simverse.execute.service_trace_vllm"] and args[4] == capture["method"]):
+        return "off"
+    return None
+
+
+def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir, arm=None):
     capture = _object(_json(server_raw), "server")
     if capture.get("method") != mode or capture.get("plan_sha256") != _sha(plan_raw):
         raise ValueError(f"{mode} 的原始记录与计划或方法不匹配")
@@ -251,6 +280,9 @@ def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir):
                                  "scheduler": capture.get("scheduler_observations")},
     }
     evidence = _stage_evidence(capture, source_dir, directory, trace["manifest"], plan["window"])
+    if arm is not None:
+        trace["manifest"]["run_id"] += f":{arm}"
+        trace["manifest"]["profiler_state"] = _profiler_state(capture, trace["manifest"])
     if "stage_attribution" in evidence:
         trace["stage_attribution"] = _object(evidence["stage_attribution"], "server.stage_attribution")
         spans.extend(_list(evidence.get("stage_spans", []), "server.stage_spans"))
@@ -268,7 +300,7 @@ def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir):
     preflight = capture.get("preflight_free_bytes", [])
     budget_met = (isinstance(preflight, list) and len(preflight) == plan["tp"] and
                   all(type(value) is int and value >= plan["minimum_device_memory_bytes"] for value in preflight))
-    return {
+    result = {
         "source_kind": kind, "runtime": runtime, "max_arrival_drift_ns": max_drift,
         "arrivals_within_tolerance": max_drift <= plan["arrival_tolerance_ns"],
         "observed_phase_requests": dict(request_coverage),
@@ -281,7 +313,11 @@ def _package_mode(plan, plan_raw, mode, directory, server_raw, source_dir):
         "stage_reconciliation": summary["stage_reconciliation"],
         "memory_coverage": memory_coverage(summary["runtime_observations"]["ranks"]),
         "preflight_budget_met": budget_met,
-    }, outputs
+    }
+    if arm is not None:
+        result.update(profiler_state=trace["manifest"]["profiler_state"], trace_sha256=summary["trace_sha256"],
+                      ttft_sample_count=summary["ttft"]["sample_count"], warmup_runs=capture.get("warmup_runs"))
+    return result, outputs
 
 
 def _capture_mode(plan_path, method, directory, nsys_version):
@@ -302,46 +338,96 @@ def _capture_mode(plan_path, method, directory, nsys_version):
             result = subprocess.run(args, stdout=log, stderr=subprocess.STDOUT)
             if result.returncode:
                 raise ValueError(f"{method} 的 {args[0]} 退出码 {result.returncode}，详见 {log_path}")
+    capture = _json(spool.read_bytes())
+    capture["nsys_enabled"] = nsys_version is not None
     if nsys_version:
-        capture = _json(spool.read_bytes())
         capture["runtime"]["nsys"] = {"version": nsys_version, "options": options}
         capture["nsys"]["commands"] = commands
         capture["nsys"]["sqlite_sha256"] = raw_file_sha256(directory / "profile.sqlite")
-        _save(spool, capture)
+    _save(spool, capture)
     return spool
 
 
-def collect_service_traces(plan_path: Path, output: Path, replay: Path | None = None, *, nsys=False):
+def _nsys_version():
+    version = subprocess.run(["nsys", "--version"], capture_output=True, text=True)
+    if version.returncode or not version.stdout.strip():
+        raise ValueError("无法读取 Nsight Systems 版本")
+    return version.stdout.strip()
+
+
+def _collect_trial(plan, raw, output, replay, method, nsys_version, arm=None):
+    relative = Path(arm, method) if arm else Path(method)
+    directory = output / relative
+    source_dir = directory if replay is None else replay / relative
+    if replay is not None:
+        try:
+            server_raw = (source_dir / "server.json").read_bytes()
+        except FileNotFoundError:
+            return None, None
+    directory.mkdir(parents=True)
+    if replay is None:
+        spool = _capture_mode(output / "plan.json", method, directory, nsys_version)
+        server_raw = spool.read_bytes()
+    result = _package_mode(plan, raw, method, directory, server_raw, source_dir, arm)
+    if replay is None:
+        spool.unlink()
+    return result
+
+
+def _profiler_pairs(plan, raw, output, replay):
+    version, version_error = None, None
+    if replay is None:
+        try:
+            version = _nsys_version()
+        except (OSError, ValueError) as exc:
+            version_error = str(exc)
+    pairs = {}
+    for method in METHODS:
+        trials, sequences, traces, missing = {}, {}, {}, {}
+        for arm in ("off", "on"):
+            trial, outputs = None, None
+            if arm == "on" and version_error:
+                missing[arm] = version_error
+            else:
+                try:
+                    trial, outputs = _collect_trial(plan, raw, output, replay, method,
+                                                    version if arm == "on" else None, arm)
+                    if trial is None:
+                        missing[arm] = "缺少原始 server.json"
+                except (OSError, ValueError) as exc:
+                    missing[arm] = str(exc)
+            trials[arm], sequences[arm] = trial, outputs
+            traces[arm] = None if trial is None else {
+                "path": f"{arm}/{method}/trace.json", "trace_sha256": trial["trace_sha256"],
+                "source_kind": trial["source_kind"], "profiler_state": trial["profiler_state"],
+            }
+        pair = compare_profiler_pair(plan, trials["off"], trials["on"], sequences["off"], sequences["on"], missing)
+        pairs[method] = {**pair, "traces": traces}
+    result = {"run_id": plan["run_id"], "plan_sha256": _sha(raw), "pairs": pairs}
+    _save(output / "profiler_overhead.json", result)
+    return result
+
+
+def collect_service_traces(plan_path: Path, output: Path, replay: Path | None = None, *, nsys=False, nsys_pair=False):
     plan, raw = read_plan(plan_path)
+    if nsys and nsys_pair:
+        raise ValueError("--nsys 与 --nsys-pair 不能同时使用")
     if nsys and replay is not None:
         raise ValueError("--nsys 用于实采，离线重放使用 --replay")
     if replay is not None and not replay.is_dir():
         raise ValueError(f"重放目录不存在：{replay}")
-    nsys_version = None
-    if nsys:
-        version = subprocess.run(["nsys", "--version"], capture_output=True, text=True)
-        nsys_version = version.stdout.strip()
-        if version.returncode or not nsys_version:
-            raise ValueError("无法读取 Nsight Systems 版本")
+    nsys_version = _nsys_version() if nsys else None
     output.mkdir(parents=True, exist_ok=False)
     (output / "plan.json").write_bytes(raw)
+    if nsys_pair:
+        return _profiler_pairs(plan, raw, output, replay)
     modes, output_sequences, missing_modes = {}, {}, {}
     for method in METHODS:
-        directory = output / method
-        if replay is not None:
-            try:
-                server_raw = (replay / method / "server.json").read_bytes()
-            except FileNotFoundError:
-                missing_modes[method] = "缺少原始 server.json"
-                continue
-        directory.mkdir()
-        if replay is None:
-            spool = _capture_mode(output / "plan.json", method, directory, nsys_version)
-            server_raw = spool.read_bytes()
-        source_dir = directory if replay is None else replay / method
-        modes[method], output_sequences[method] = _package_mode(plan, raw, method, directory, server_raw, source_dir)
-        if replay is None:
-            spool.unlink()
+        trial, sequences = _collect_trial(plan, raw, output, replay, method, nsys_version)
+        if trial is None:
+            missing_modes[method] = "缺少原始 server.json"
+            continue
+        modes[method], output_sequences[method] = trial, sequences
 
     baseline = modes.get("baseline")
     eligibility, output_mismatches = compare_modes(plan, modes, output_sequences, missing_modes)

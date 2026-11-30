@@ -18,6 +18,86 @@ def memory_coverage(ranks):
     return {"expected_count": len(ranks), "observed_count": observed, "complete": bool(ranks) and observed == len(ranks)}
 
 
+def _pair_checks(plan, left, right, left_outputs, right_outputs, *, ignore_nsys=False):
+    # Packaging has already validated both request inventories against the same plan.
+    same_window = left["window"] == right["window"]
+    mismatches = []
+    pair_drift = 0 if same_window else None
+    for rid, (arrival, result) in right_outputs.items():
+        other_arrival, other_result = left_outputs[rid]
+        if same_window:
+            pair_drift = max(pair_drift, abs(arrival - other_arrival))
+        if result != other_result:
+            mismatches.append(rid)
+    runtimes = [row["runtime"] for row in (left, right)]
+    if ignore_nsys:
+        runtimes = [{k: v for k, v in runtime.items() if k != "nsys"} for runtime in runtimes]
+    same_identity = left["source_kind"] == right["source_kind"] and runtimes[0] == runtimes[1]
+    arrivals_match = left["arrivals_within_tolerance"] and right["arrivals_within_tolerance"] and (
+        pair_drift is None or pair_drift <= plan["arrival_tolerance_ns"]
+    )
+    return {
+        "source_and_runtime": None if same_identity else "采集来源或运行时身份不匹配",
+        "arrival_alignment": None if arrivals_match else "到达偏差超过计划门槛",
+        "window_and_clock": None if same_window else "观测窗口、时钟或时间基准不匹配",
+        "output_consistency": None if not mismatches else "输出 token、结束状态或停止原因不匹配",
+    }, pair_drift, mismatches
+
+
+def _hardware_reason(runs, eligible):
+    if not all(row["source_kind"] == "captured" for row in runs):
+        return "两路须均为硬件采集记录"
+    if not eligible:
+        return "同负载对账资格未通过"
+    if not all(row["preflight_budget_met"] for row in runs):
+        return "缺少通过前置显存门槛的证据"
+    return None
+
+
+def compare_profiler_pair(plan, off, on, off_outputs, on_outputs, missing):
+    """Compare one method's two service summaries using the unprofiled run as reference."""
+    if off is None or on is None:
+        checks = {"availability": "缺少配对采集记录"}
+        pair_drift = mismatches = None
+        hardware_reason = checks["availability"]
+    else:
+        checks, pair_drift, mismatches = _pair_checks(plan, off, on, off_outputs, on_outputs, ignore_nsys=True)
+        checks["profiler_state"] = (None if (off["profiler_state"], on["profiler_state"]) == ("off", "on")
+                                    else "采集证据与 Nsight 开关不匹配")
+        expected_warmups = plan.get("warmup_runs", 1)
+        warmups = (off.get("warmup_runs"), on.get("warmup_runs"))
+        legacy_fixture = warmups == (None, None) and off["source_kind"] == on["source_kind"] == "synthetic"
+        warmups_match = legacy_fixture or all(type(n) is int and n == expected_warmups for n in warmups)
+        checks["warmup_runs"] = None if warmups_match else "两侧预热次数缺失或与计划不匹配"
+        hardware_reason = _hardware_reason((off, on), not any(checks.values()))
+        if hardware_reason is None and not (off["ttft_sample_count"] and on["ttft_sample_count"]):
+            hardware_reason = "缺少可核对 TTFT 开销的硬件样本"
+    pair_reason = next((reason for reason in checks.values() if reason is not None), None)
+    arms = {"off": off, "on": on}
+    metrics = {}
+    for name in ("completed_token_per_s", "event_token_per_s", "ttft_p50_ms", "ttft_p95_ms"):
+        values = {arm: row["metrics"][name] if row is not None else None for arm, row in arms.items()}
+        before, after = values["off"], values["on"]
+        reason = pair_reason
+        delta = percent = None
+        if reason is None:
+            if before is None or after is None:
+                reason = "缺少可配对的指标样本"
+            else:
+                delta = after - before
+                if before == 0:
+                    reason = "关闭 Nsight 的指标为零，无法计算相对开销"
+                else:
+                    loss = before - after if name.endswith("_per_s") else delta
+                    percent = loss / before * 100
+        metrics[name] = {**values, "delta": delta, "overhead_percent": percent, "reason": reason}
+    return {"paired": pair_reason is None, "hardware_eligible": hardware_reason is None,
+            "hardware_reason": hardware_reason, "checks": checks, "missing": missing,
+            "output_mismatches": mismatches, "max_arrival_delta_ns": pair_drift,
+            "sample_counts": {arm: row["ttft_sample_count"] if row is not None else None for arm, row in arms.items()},
+            "metrics": metrics}
+
+
 def compare_modes(plan, modes, outputs, missing_modes):
     baseline = modes.get("baseline")
     pairs, output_mismatches = {}, {}
@@ -33,29 +113,11 @@ def compare_modes(plan, modes, outputs, missing_modes):
                              "candidate_minus_baseline": None}
             output_mismatches[method] = None
             continue
-        same_window = baseline["window"] == candidate["window"]
-        mismatches = []
-        pair_drift = 0 if same_window else None
-        for rid, (arrival, result) in outputs[method].items():
-            baseline_arrival, baseline_result = outputs["baseline"][rid]
-            if pair_drift is not None:
-                pair_drift = max(pair_drift, abs(arrival - baseline_arrival))
-            if result != baseline_result:
-                mismatches.append(rid)
+        checks, pair_drift, mismatches = _pair_checks(plan, baseline, candidate, outputs["baseline"], outputs[method])
         output_mismatches[method] = mismatches
         runs = (baseline, candidate)
-        same_identity = baseline["source_kind"] == candidate["source_kind"] and baseline["runtime"] == candidate["runtime"]
-        arrivals_match = all(row["arrivals_within_tolerance"] for row in runs) and (
-            pair_drift is None or pair_drift <= plan["arrival_tolerance_ns"]
-        )
-        checks = {
-            "source_and_runtime": None if same_identity else "采集来源或运行时身份不匹配",
-            "arrival_alignment": None if arrivals_match else "到达偏差超过计划门槛",
-            "window_and_clock": None if same_window else "观测窗口、时钟或时间基准不匹配",
-            "output_consistency": None if not mismatches else "输出 token、结束状态或停止原因不匹配",
-            "successful_samples": None if all(row["metrics"]["ttft_p95_ms"] is not None for row in runs)
-            else "缺少窗口内成功请求的样本",
-        }
+        checks["successful_samples"] = (None if all(row["metrics"]["ttft_p95_ms"] is not None for row in runs)
+                                        else "缺少窗口内成功请求的样本")
         comparable = all(reason is None for reason in checks.values())
         residuals = [row["stage_reconciliation"]["attribution"]["unattributed_ns"] for row in runs]
         limit = plan.get("max_unattributed_ns")
@@ -76,14 +138,7 @@ def compare_modes(plan, modes, outputs, missing_modes):
             "unattributed_limit": residual_reason,
         })
         eligible = all(reason is None for reason in checks.values())
-        if not all(row["source_kind"] == "captured" for row in runs):
-            hardware_reason = "两路须均为硬件采集记录"
-        elif not eligible:
-            hardware_reason = "同负载对账资格未通过"
-        elif not all(row["preflight_budget_met"] for row in runs):
-            hardware_reason = "缺少通过前置显存门槛的证据"
-        else:
-            hardware_reason = None
+        hardware_reason = _hardware_reason(runs, eligible)
         deltas = {}
         for key, value in candidate["metrics"].items():
             base = baseline["metrics"][key]
