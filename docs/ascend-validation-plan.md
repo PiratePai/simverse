@@ -1,12 +1,12 @@
 # 昇腾验证计划
 
-更新于 2026-11-20。新增设备与采数优先 910B3。后续 910C、950DT 和 950PR 按 SKU 单独登记，H100/H200/L40 保留现有回归。910B3、910C、A2/A3 系统和 950 的能力分别验收，CUDA SM 数与 NPU 核数分开登记。工程优先级见 [待开发计划](../ROADMAP.md)。
+更新于 2026-12-07。新增设备与采数优先 910B3。后续 910C、950DT 和 950PR 按 SKU 单独登记，H100/H200/L40 保留现有回归。910B3、910C、A2/A3 系统和 950 的能力分别验收，CUDA SM 数与 NPU 核数分开登记。工程优先级见 [待开发计划](../ROADMAP.md)。
 
 ## 1. 已有证据与交付顺序
 
 910B3 已提供继承旧仓假设的 BF16 解析档，工作台可选择目标和 DT 草稿设备。V4.1 和未支持的量化路径会被拒绝。R28 与 R29 为局部归档，R29 留有 TP1、物理卡 5 的少层随机权重 fixture 产 token 记录。真实 checkpoint、实际后端数值、TP2/EP2 集成与容量未验收。AllGather 的规范化分子、逐头 MRoPE、来源完整性和容量解释仍需修正。原始归档与派生审查同时保留。见 [910B3 解析档](validation/ascend-910b3-device.md)、[R28](validation/ascend-910b3-20261117.md) 和 [R29 审查](validation/ascend-910b3-r29-review.md)。
 
-解析、条件记录和归档 profile 已共用计数与成本选用路径。工作台默认展示成本组，按原始账本保留细粒度计数。R28 GEMM 和 R29 通信沿用各自的条件对照档。R30 [PR #26](https://github.com/PiratePai/simverse/pull/26) 仍开放。分支重建报告记录六个 run 的 42 条消费文件哈希及 GroupedMoE/KV-write 剩余量。原件在仓库外，`--check` 校验派生产物。正式成本需要补运行身份和组归属。见 [成本组简化说明](validation/cost-group-simplification-20261118.md)。
+解析、条件记录和归档 profile 已共用计数与成本选用路径。工作台默认展示成本组，按原始账本保留细粒度计数。R28 GEMM 和 R29 通信沿用各自的条件对照档。R30 的离线审计已随 [PR #26](https://github.com/PiratePai/simverse/pull/26) 合入：`tools/import_ascend_profiles.py` 把外部 profiler 产物导入为仓内审计包 `assets/profile_audit/ascend_910b_profile_audit_v1`，`simverse ascend-audit --check` 校验 manifest 哈希，工作台只读抽屉可查看和导出。重建报告记录六个 run 的 42 条消费文件哈希及 GroupedMoE/KV-write 剩余量。原件在仓库外，`--check` 校验派生产物。正式成本需要补运行身份和组归属。见 [成本组简化说明](validation/cost-group-simplification-20261118.md)、[审计报告](validation/ascend-profile-audit-20261117.md) 和 [重建审查](validation/ascend-profile-audit-r30-rebuild-20261118.md)。
 
 | 优先级 / 任务 | 具体交付 | 验收 |
 | --- | --- | --- |
@@ -114,7 +114,7 @@ coverage / fallback_reason / evidence_ref`，以及按模型、阶段、算子�
 5. 开/关校准重放确保 Work/Traffic/Memory 逐字段不变；成本所覆盖的部署域有预算与
    数值证据后再讨论排名。原 PR21 的代理、冲突结果和缺元数据摘要不进入训练/留出。
 
-导入后的差异、覆盖与回退信息应能从工作台查看和导出。R30 分支的离线审计界面按 audit-only 验收，NPU 生产校准独立验收。
+导入后的差异、覆盖与回退信息应能从工作台查看和导出。R30 的离线审计界面（`simverse ascend-audit`、`/api/v2/profile-audit/<set_id>`）按 audit-only 验收，NPU 生产校准独立验收。
 
 ## 4. 官方实现参考与取舍
 
