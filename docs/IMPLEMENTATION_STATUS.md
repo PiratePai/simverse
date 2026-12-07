@@ -1,5 +1,40 @@
 # Simverse 重构实施状态（M0–M5 验收清单）
 
+当前开发优先级见 [待开发计划](../ROADMAP.md)。
+
+## 2026-12-07 R30 合入主线
+
+R30 分支（Ascend profiling 离线审计、审查整改与从原件重建）与 `main@fbd75c2` 合并，
+随 [PR #26](https://github.com/PiratePai/simverse/pull/26) 合入。合并解决 5 个文件的冲突：
+`simverse/cli.py` 与 `simverse/static/workbench.js` 取两侧新增的并集——保留 R30 的
+`simverse ascend-audit` 子命令、审计抽屉状态与导出，以及主线的 `collect-service-trace`、
+`trace-summary` 子命令、统一后的 `exportCsv(kind)` 和乱序保护字段 `latestRunRequest`；
+R30 的审计代码不引用主线已删除的 `selectedRowKey/matrixRuns/scenarioOf`。ROADMAP 与
+昇腾验证计划采用主线重写后的结构，R30 的表述按合入后状态改写（"PR #26 仍开放"改为
+已合入，指向分支提交的链接改为仓内相对链接）。
+交付物与边界不变：审计包 `assets/profile_audit/ascend_910b_profile_audit_v1` 保持
+`calibration_admission=not-admitted`，不进入 PROFILE_SETS/CalibratedPricer，不改 DEVICES、
+模型执行状态与部署排名，R17/R18/G-D7/R02b 未解除；六个 run 的原件仍在仓库外，运行身份
+（#28）、ownership pin（#29）、实现成本缺口（#30）与离线模型边界（#31）仍待补。
+验证方式：仅源码核对、离线测试与既有归档数据的重放；**没有 NPU/GPU 执行，也没有新做硬件测量**。
+数值变化：无——合并不改变固定场景的 Work/Traffic/Memory 与成本输出。
+运行：Windows / Python 3.12.13（torch 2.15.0+cpu、transformers 5.22.1、Flask 3.1.3、pytest 9.2.0）
+执行 `python -m pytest tests -q`：4 次中 3 次 **798 passed，exit 0**（48–68 s，含依赖 torch 的 live probe）；
+另 1 次有 `tests/test_service_trace.py::test_nsys_repetitions_honor_archived_count_when_last_round_is_absent`
+单项失败（未捕获堆栈），其后两次全量以及合并树 34 次、主线导出 25 次定向重跑和两侧各 3 次整文件运行均未复现，
+未发现与本次合并的关联；
+`node --check simverse/static/workbench.js`、`tools/import_ascend_profiles.py --check`、
+`tools/review_ascend_profile_audit_r30.py --check`、`tools/review_ascend_profile_audit_r30_rebuild.py --check`、
+`simverse ascend-audit --check`、`tools/replay_frozen.py r23/r26/r27`、`tools/replay_cost_integrity_r27.py --check`、
+`tools/replay_qwen36_mrope.py --check`、`tools/replay_qwen36_mtp.py --check`、`tools/replay_v41_moe/quant/swiglu.py --check`、
+`tools/replay_cost_groups.py`（15 场景）、`tools/distill_ascend_cost_records.py --check`、
+`tools/replay_ascend_record_costs.py --check`、`tools/review_ascend_r29.py --check` 均 exit 0。
+主线导出与合并树的 `run-v2` 在 V4.1 baseline TP8、Qwen3.6+DFlash 默认场景、910B3 上的 Qwen3.6 baseline TP2、
+DFlash TP4（R29 记录档）与 DFlash TP2/EP2 五个场景逐叶比较，除 `manifest.code_revision` 及其派生的
+`run_id` 外无差异。已知遗留（非本次合并引入）：`tools/replay_v41_csa2_core.py --check` 自 PR #36（`7228e75`）
+起在主线报 `M01_tpot_analytical 漂移`，合并前后表现一致；`tests/test_qwen36_mtp_r23.py` 的 live probe 会原地
+改写 tracked fixture `tests/fixtures/qwen36_mtp_r23_numeric.json`，Python 小版本不同时会在工作区留下差异。
+
 ## 2026-11-18 R30 审查整改：从原件重建与遗留缺口
 
 PR #26 审查（[报告](validation/ascend-profile-audit-r30-review.md)，历史记录）指出的
@@ -26,6 +61,10 @@ P1 已整改：**2026-11-18 在本机原件上**用修复后的 `tools/import_as
 #31 离线模型边界）。历史审查 record（旧包缺源哈希）按 commit 保留，不改写。
 本轮无 NPU 执行；全量测试结果见"运行"行。
 
+## 2026-11-19 仓库审视
+
+审视基线 `main@d8dfbfc`，Windows / Python 3.12 全量 580 项通过。额外检查复现了 wheel 缺生产资产、无效场景请求返回 500、扫描跨缺失点插值、比较资格缺证据放行以及导出时间轴以 0 ms 表示未计价阶段。入口与比较问题已通过 [R10 验证](validation/entry-scan-compare-fixes-20261119.md)。未计价阶段与 trace 兼容的修正见下方 2026-11-20 记录。
+
 ## 2026-11-18 成本组与统一选用路径
 
 新增 CostSession，移除条件记录的二次全量求值；一次计数/lowering/容量/解析定价，缓存阶段成本
@@ -37,6 +76,76 @@ DSH 只读核对的四项建议已落实，主控负责全量验收。规划和�
 全量 `py -3.12 -m pytest tests -q`：**580 passed**（24.95s）；R27/R26 冻结回放与
 七场景 Ascend 覆盖计划无漂移，JavaScript 静态检查通过。浏览器核验解析、R29 TP2 命中、
 TP8 全回退与组 CSV；下载的 7 组与同场景 API/CLI 导出逐字段相同。
+
+## 2026-11-20 KV 计数、未知时长和归档入口修正
+
+- CUDA 生产目录的 GQA 在 `TP > Hkv` 时每 rank 持 1 个 KV 头。同一个规则用于目标、DFlash、MTP 的投影与流量，以及权重、缓存和临时对象。默认 H100 TP8 预设的解析 TPOT 从 36.859181 ms 变为 36.844173 ms，已知显存下界从 2,832,959,265 B 变为 2,654,701,345 B。Ascend 条件档及历史 H200 的假设与对应锚点沿用原适用域。来源为仓内固定的 [vLLM 注意力实现](https://github.com/vllm-project/vllm/blob/dc74b8cbbbe3dbb9399fe369757d63defd614cc2/vllm/model_executor/models/qwen3_next.py#L306-L315)和 [QKVParallelLinear](https://github.com/vllm-project/vllm/blob/dc74b8cbbbe3dbb9399fe369757d63defd614cc2/vllm/model_executor/layers/linear.py#L1110-L1125)。
+- DFlash 的 `commit_rewind` 和 `hidden_extract` 在事件和 M04 分解中返回未知及原因，trace CSV 的时长留空。轮耗时与 TPOT 提供已计价阶段下界。DT 串行轮补入此前已计价但漏列的 T→D 传输。经过未知步骤的事件只提供开始时间下界，流水周期披露省略的步骤。
+- `simverse archive {run,sweep,export}` 提供 v0.1 离线重放。原 v0.1 网页、HTTP 路由和顶层命令退役。新结果的选用指标和执行详情统一走 canonical 字段与 `cost.selection`，记录、校准回放工具已迁移。旧版 v0.2 结果仍可通过 `export-v2` 导出。
+- 工作台只接受最近一次单场景运行的响应。Playwright 1.65.0 的 [路由拦截](https://playwright.dev/docs/api/class-route)用于控制真实 Chrome 中的到达顺序。两个测试覆盖旧成功与旧 HTTP 失败，均核对新 `run_id`、时间轴和下载身份，接入 Windows 合入门禁。
+- 冻结证据保持原文件。15 个离线回放场景覆盖 5 个 CUDA 新数值锚点和 10 个原计数与容量锚点，另复核 7 个 Ascend 成本覆盖场景。R23、R26、R27 的历史对账通过 `tools/replay_frozen.py` 在合并前的 `a457c76` 复跑。源码核对、离线数值回归和浏览器验证分别记录，未做硬件测量。
+
+## 2026-11-20 合入后复查修正
+
+- 固定 K 的接受分布未知时保留 K，动态 K 保持未知。两者保留可计算的目标端显存、基线和同一份运行身份。整轮时长和 TPOT 返回 null 并附原因。Engram CPU offload 的 GPU 耗时、后继事件开始时间和流水周期披露为已计价部分的下界或部分模拟。
+- 旧 v0.2 trace 优先读取选用事件，依次回退至旧记录选用事件和纯解析事件。工作台单独展示导出错误。Chrome 回归经实际按钮和下载内容核对 run_id。
+- EP 专家分配共用同一份并行规则。已固定的 Qwen CUDA KV 几何沿用仓内 vLLM `dc74b8cb`，新增 DFlash TP16 投影与驻留手算回归。逐行价格和 Roofline 点共用一次投影。
+- 新结果的同卡清单读取 `cost.memory.colocated_ranks[i]`，M06 与能力检查名称沿用原格式。选用时间轴、流水模拟与解析结果相同的场景直接读取顶层 `execution` 和 `cost.pipeline_sim`。有差异时读取 `cost.selection` 中的对应字段。旧结果仍可从文件导出。
+- 历史回放入口统一调用 `a457c76` 的实现。Windows / Python 3.12 全量 679 项、Chrome 3 项、15 个冻结场景、Ascend 7 个回放场景和 H200 9 个对照点通过。15 个冻结场景按原序列化口径核对已有数值与库存摘要。未新增硬件测量。
+
+## 2026-12-01 R07b/R09 Nsight 执行顺序分组
+
+多轮报告按先开、先关分别汇总每种方法的吞吐和 TTFT 开销，并给出两组中位数的差值及方向。离线 baseline 的先关组和先开组分别有 2 对和 1 对，完成吞吐开销中位数分别为 +37.5% 和 −300%。DFlash 缺少整组时保留可用组的统计。MTP 在关闭侧吞吐为零时仍可比较原单位差值。Windows 和 WSL 缺少匹配的 CUDA 环境，顺序差异的硬件观测待实采。[分组口径与离线验收](validation/r07b-r09-trace-acceptance.md#先开与先关的开销比较)
+
+## 2026-12-01 R07b/R09 Nsight 开关多轮重复
+
+`collect-service-trace --nsys-pair --repetitions N` 按奇偶轮交替开关顺序。三路逐试次复用 `trace-summary`，按方法汇总配对开销的中位数、中位绝对偏差和有效配对数。三轮离线样本中，baseline 完成吞吐开销的中位数为 0%，MAD 为 75 个百分点。DFlash 两轮各缺一侧，有效配对数为 1。MTP 有 3 个完整配对，其中 2 个可计算完成吞吐的相对开销。当前 Windows 和 WSL 缺少匹配的 CUDA 环境，硬件开销待实采。[多轮采集与重放验收](validation/r07b-r09-trace-acceptance.md#多轮独立重复)
+
+## 2026-12-01 R07b/R09 Nsight 开关配对
+
+`collect-service-trace --nsys-pair` 对 baseline、DFlash、MTP 各运行一对开关试次，使用同一份计划，由 `trace-summary` 归约两类吞吐和服务端 TTFT。离线样本复核了吞吐下降、TTFT 增长、反向变化和零变化，也覆盖单侧失败、身份不符、分母为零及 TTFT 缺样本。当前 Windows 和 WSL 均缺匹配 CUDA 环境，硬件开销仍待实采。[配对采集与手算样本](validation/r07b-r09-trace-acceptance.md#nsight-开关配对与开销)
+
+## 2026-12-01 R07b/R09 Nsight Systems 阶段导入
+
+`collect-service-trace --nsys` 为三路采集增加逐 rank NVTX 标记和服务端时钟锚点。SQLite 重放关联 CUDA API 与 GPU 执行区间，生成已有阶段资源字段，由 `trace-summary` 统一归约。三路合成样本均得到 40 ms 窗口、25 ms 已归属、15 ms 未归属和 100 token/s 完成吞吐。缺锚点或阶段证据时保留未知。本次环境只有 Intel Arc B390，匹配 CUDA 环境的实采仍待完成。[验收方案](validation/r07b-r09-trace-acceptance.md#nsight-systems-同钟对账)
+
+## 2026-11-22 R07b/R09 三路同负载对账
+
+`trace-summary` 归约阶段覆盖率、每资源 busy 时间和未归属时长。`collect-service-trace` 将 DFlash 与 MTP 分别与 baseline 配对，披露服务指标可比性、覆盖与显存缺项、残差门槛和硬件比较资格。离线手算覆盖 40 ms 窗口内 25 ms 区间并集和 15 ms 未归属时长，跨时钟或缺项返回未知。三路完成吞吐仍为 100 token/s。当前环境无匹配的 CUDA 和 vLLM，硬件采集待验证。[验收方案](validation/r07b-r09-trace-acceptance.md#三路阶段对账与比较资格)
+
+## 2026-11-22 R07b/R09 投机轮与服务端输出组
+
+DFlash 与 MTP 按后端原生请求 ID 和 scheduler 输出偏移关联服务端输出。`trace-summary` 报告每轮提交数、输出与组序号、目标侧 `bonus` 或 `replacement`，并保留提交联合分布及缺项。离线手算样本核对多轮合并、重复 token、截断、缺失轮和冲突记录，三路完成吞吐仍为 100 token/s。当前环境无匹配的 CUDA 设备与 vLLM，硬件验证待实采。[验收方案](validation/r07b-r09-trace-acceptance.md#投机轮与服务端输出组)
+
+## 2026-11-22 R07b/R09 拒绝采样、CPU 回退与整卡显存
+
+DFlash 和 MTP 增加独立的拒绝采样 CUDA 事件和 CPU scheduler 回退耗时。三路按物理 GPU UUID 采样显存，运行摘要分别记录整卡的采样峰值和 PyTorch allocator 峰值。双 rank 离线样本校验了分位数、零次回退、缺失记录和异常输入，完成吞吐仍为 100 token/s。当前环境无匹配的 CUDA 设备和 vLLM，硬件数据待实采。[验收方案](validation/r07b-r09-trace-acceptance.md)
+
+## 2026-11-21 R07b/R09 三路同负载服务端采集
+
+`simverse collect-service-trace` 从固定的 vLLM `11aa1369` 分进程采集三路服务端增量输出组、实际到达、原生请求阶段和投机接受统计。轮内探针覆盖 DFlash 和 MTP 的 draft、verify、recovery。三路采集各 rank 的运行时 allocator 峰值和窗口。`trace-summary` 归约双 rank 合成样本，校验阶段、显存和缺项。三路完成吞吐维持 100 token/s，TTFT P50 为 4 ms，P95 为 6 ms。当前机器无可用 CUDA 设备与 vLLM，设备实采和整卡峰值仍待匹配环境。[验收方案](validation/r07b-r09-trace-acceptance.md)
+
+## 2026-11-21 R07b/R09 离线请求轨迹与服务端 TTFT
+
+新增 `simverse trace-summary`。输入校验覆盖请求与轮 ID、提交序号、时钟和时间基准、终止顺序、请求清单摘要及采集原始文件 SHA256。摘要复用现有归约器计算 ITL、吞吐和最近秩分位，并按服务端到达与提交时刻计算 TTFT、E2E 和组合 SLO。人工轨迹核对 100 token/s 完成吞吐、175 token/s 事件吞吐、TTFT P50 4 ms 与 P95 6 ms。三路匹配硬件的服务采集与阶段残差仍待验收。见 [端到端 trace 验收方案](https://github.com/PiratePai/simverse/blob/main/docs/validation/r07b-r09-trace-acceptance.md)。
+
+## 2026-11-21 R07b/R09 完成请求吞吐修复
+
+完成请求计数、吞吐与 goodput 共用 `[start,end)` 窗口筛选。离线样本的完成吞吐从误计的 200 token/s 修正为 100 token/s，共计 2 个完成请求。事件吞吐仍为 175 token/s。新增一条 V08 回归，并验证最后一个输出恰好落在窗口左边界的情况。
+
+## 2026-11-20 R07b/R09 方案验收
+
+已核对请求轨迹可复用的归约、事件校验、导出和成本蒸馏入口。已约定三路配对、字段、时间边界、离线手算和真实采集准入条件。手算样本复现了完成吞吐的跨窗计数缺口。离线请求导入和 TTFT 归约在后续实现，上机采集仍待实施。本轮文档验收核对了 106 项仓内链接、5 个源码工作台文档路由和手算样本。Windows / Python 3.12 全量 679 项通过。见 [端到端 trace 验收方案](https://github.com/PiratePai/simverse/blob/main/docs/validation/r07b-r09-trace-acceptance.md)。
+
+## 2026-11-20 重复实现与入口归整（PR #34 历史记录）
+
+以下记录 PR #34 合入时的入口和结果口径。后续变更见本页 2026-11-20 KV 计数与合入后复查记录。
+
+- GQA 的目标与草稿计数、显存和分片说明共用每 rank 几何计算。同卡与 baseline/DT 复用目标端显存对象组装，分别保留自己的草稿驻留和预算契约。
+- 接受率由方法层校验，HTTP 和 CLI 解码复用同一规则。空逐位接受率在入口给出字段错误，经 `run_v2` 直接调用时返回失败结果。默认扫描保留 27 个输出点，按完整场景摘要在请求内复用求值，实际运行 25 次。
+- 工作台和 CLI 使用同一个 CSV 生成器。工作台通过 `POST /api/v2/export/{ops,groups}` 提交已有结果，保留大整数和旧结果的解析行价回退。旧 GET 导出路由继续返回 410。v0.1 CLI 和 HTTP 适配器归入 `simverse/legacy`，公开命令和路由继续供归档重放。记录成本指标别名和报告副本按现有回放契约保留。
+- KV 数值评估基于 [vLLM 固定提交 `dc74b8cb`](https://github.com/vllm-project/vllm/tree/dc74b8cbbbe3dbb9399fe369757d63defd614cc2) 的 `Qwen3NextAttention` 与 `QKVParallelLinear` 源码。对 Qwen3.6 的 2 个 KV 头，vLLM 在 TP4/8 按单头跨 rank 复制。仿真旧口径按每 rank 2 头计。临时替换几何规则的离线试算中，默认 H100 TP8 预设的 TPOT 从 36.859181 ms 变为 36.844173 ms，已知显存下界减少 178,257,920 B。15 个冻结场景中有 9 个改变计数和容量，影响 Ascend 条件成本及历史 H200 235B 对照。此次归整保留冻结口径，数值变更需要按后端和归档采集口径分别验收。
+- Windows / Python 3.12 全量 672 项通过。15 场景冻结回放、R27 归因和 JavaScript 语法检查通过。无头 Chrome 从真实工作台运行默认预设，下载两类 CSV 和结果 JSON，并用 CLI 从同一 JSON 导出比较，两类 CSV 内容一致。归档首页和注册表可访问。此次验证使用源码、离线回放和本地浏览器。
 
 ## 2026-11-17 Ascend 逐记录成本与补采计划
 
@@ -184,10 +293,10 @@ norm BF16 未量化 + ≤SM90 Marlin W8A16/W4A16 执行域激活 BF16；scale_fm
 变体登记 G-C14。早前 dtype 域收紧：valid domain 固定 official V4.1 config dtype=bfloat16；full_config 的 float16/float32/缺失 dtype 明确拒绝，无 full_config 仅固定资产 BF16 默认。Gate 修复：GateLinear 权重沿 model loader BF16、输入由 pinned mHC layer_input BF16 证明，均 2B；moe_gate 权重 1,966,080→3,932,160 B/层、输入 5,120→10,240 B/token；新增 linear.py/base_loader.py/layer.py pin（14 文件）；数值见报告 §10。三轮复核：fused EP 只按 mega 断言、共享专家独立相加、ExpertMapManager 未入 pin 读取点登记、证据包 SHA256 自校验，见报告 §9）；2026-11-12（R21：V4.1 MoE scoring/top-k/分组路由按 14 文件 pin source-checked 建模——sqrtsoftplus/noaux_tc 平坦偏置 top-6 无分组、FP32 logits 出口修正、路由偏置对象、EP 保守整除域（仅 mega 断言）；早前 R20：V4.1 CSA2 索引打分/top-k/candidate block 按 21 文件 pin source-checked 建模并修正记录宽度/bf16 权重与激活/主 attention norm 常驻/环形 state/设备 family 校验；R07a：DFlash 服务栈双栈审计（G-C3 核对部分解除）+ ctx 投影跨度基、草稿生效块与 full 层非因果三修正；同日早前 R06：Qwen3.6 GDN+MoE 小尺寸 CPU forward 对照 + attn_output_gate 漏计修正，rebase 到 R05 mHC/Sinkhorn 修正之上；早前 R04/两模型门禁/A 组/校准段落保留为历史记录）。主控会话持续维护；上下文压缩后从本文件恢复。
 代码身份：本仓 git（PR #15（R23）、#16/#17（R26）、#18（R25）已合入 main；远端公开仓库 `PiratePai/simverse`）；包版本 0.2.1（对齐结果协议 v0.2；ModelIR 独立 0.3.0）。
 运行：R27 在 ZCode 会话（干净 HEAD 1196510 + 本轮改动的独立 worktree `../nv-r27-verify`，隔离并行工作台任务在主工作树的在途编辑）执行 `py -3.12 -m pytest tests -q`：**495 passed，exit 0**（含 G6 计数门禁）；`tools/replay_cost_integrity_r27.py --check`（新，活性入口）、`tools/replay_v41_csa2_core.py --check`（重基后）、`replay_v41_swiglu/quant/moe --check`、`tools/replay_qwen36_mrope.py --check`、`tools/replay_qwen36_mtp.py --check`、`py -3.12 -m simverse.cli run-v2`（status=completed）均 exit 0。主工作树同期 `pytest tests` 有 2 项 CSV 导出失败 + G6 计数差，全部来自并行工作台任务对 simverse/cli.py/tests/test_consistency.py 的未提交在途修改（本轮未触碰；对方落地时自会更新）。历史回执（非本次执行）：R25 在 ZCode 会话 469 passed；R26 在 ZCode 会话 442 passed；R23 验收修复在 Codex 宿主 425 passed；R24（PR #14 合入前）399 passed；R22 验收修复 367 passed（Codex 宿主）；dtype 修订提交 `b9a5a0f` 上 334 passed；旧 DSH 沙箱 328 passed + 6 个 `tmp_path` 环境错误（见 §3.9）。
-**pytest 收集数：618**（`py -3.12 -m pytest --collect-only -q tests`，2026-11-18：R30 重建审查后 618；此前 PR #26 审查 594→606（新增 12 项），main 成本组 580；R30 原审计 569→594（25 项）；R29 审查 543→550=离线证据 7；R28 路径移植 542→543；516→542=证据 5+forward21；469→495=R27 26；2026-11-16 R25+R26=469；442→469=R25 27；425→442=R26 17；424→425=草稿位宽 1；399→424=R23 MTP 25；367→399=R24 32；365→367=R22 回归 2；334→365=R22 量化 31）
+**pytest 收集数：798**（2026-12-07 R30 合入主线：760 + R30 离线审计 38 项（`tests/test_ascend_profile_audit_r30.py` 19、`tests/test_ascend_profile_audit_review.py` 13、`tests/test_ascend_profile_audit_ui.py` 6）；2026-11-19 R10 两批：批次二扫描/比较 36 项（tests/test_scan_compare_r10.py：sweep 口径配对与回退、find_crossover 手算锚点、统一资格矩阵与口径核对正负例）+ 批次一入口修复 56 项：tests/test_entry_points_r10.py——wheel 资产定位/清单、共享预设三入口digest 一致、run/sweep 畸形输入 4xx 字段路径、根目录文档白名单；2026-11-18 成本组回归 11 项）；历史收集说明：（`py -3.12 -m pytest --collect-only -q tests`，2026-11-17 R29 审查：543→550 = 离线证据回归7项；此前 R28 路径移植542→543；516→542 = 证据5 + forward21；此前两项任务集成516。469→495 = R27 cost-integrity 26 项（tests/test_cost_integrity_fixes.py 回归 20：路由/元数据/期望字节/chain/警告保留/身份/隔离/计数不变；tests/test_v41_quant_numeric_r27.py 数值 fixture 6：e4m3/e2m1/e8m0/MXFP4 打包双解码器/W8A16 反量化 GEMM 等价/SwiGLU 随机模糊）。2026-11-16 R25+R26 合并时为 469；442→469 = R25 注意力核本体 27 项（tests/test_v41_csa2_core.py：pin 1、调度器锚点/独立重演/负例/块公式 7、decode 手算绝对 5、prefill 手算 3、守恒/瞬态/设备 3、device_sms 拒绝 1、replay 冻结 1、门禁事实 2）；425→442 = R26 文本 MRoPE 语义 17 项（tests/test_qwen36_mrope_r26.py）；424→425 = 草稿私有专家位宽与驻留守恒回归 1 项；399→424 = R23 原生 MTP 25 项；367→399 = R24 SwiGLU/尾部 oracle 32 项；365→367 = R22 验收回归 2 项；334→365 = R22 量化映射 31 项）。
 R23 验收修复：MTP 私有层 count/cost/通信改用 `draft_quant`（与 memory 原有口径一致），共享目标 `lm_head` 继续按目标位宽读取与计价；伪模型重复登记的 final norm 驻留对象移除。固定 K=1/TP8 replay 的草稿专家 `weight_read_expected` 1,572,864→3,145,728 B、M01 66.96182490→66.96209320 ms、steady 2,841,006,528→2,841,004,480 B；target_decode/verify 冻结。`replay_qwen36_mtp.py --check` 现同步校验成本、归因和指标，避免只比较 work totals 漏掉成本漂移。来源仍为 R23 vLLM @`10a854ed`/SGLang @`1b2870d` pin；本次未执行 vLLM/SGLang 模块或 GPU 测量。
 R22 验收修复：`_coverage` 为未知 `quantization_config.*` 叶键登记 unsupported-semantic 与 gap；V4.1 仅移除已映射的 5 叶键及容器缺口，避免未来新增语义被静默放行。`ScenarioV2` 的部分 `draft_quant` 覆盖改用草稿默认档（expert_w=8），避免继承主模型的 expert_w=4。来源仍为 R22 固定 vLLM @`f358f057` 的源码 pin；本修复只调整本仓覆盖门禁与场景默认值，未执行 vLLM kernel、CPU forward 或 GPU 测量；两款主模型的部署排名限制不变。
-工作台 `py -3.12 -m simverse.cli serve` → http://127.0.0.1:8765/（生产 v0.2 首页 /；/legacy 为 v0.1 历史存档）。
+工作台 `py -3.12 -m simverse.cli serve` → http://127.0.0.1:8765/。v0.2 首页为 `/`。v0.1 离线重放使用 `simverse archive`。
 合入准则：[MERGE_CRITERIA.md](MERGE_CRITERIA.md)（G1–G17 门禁在 tests/test_merge_gate.py，测试数与本文件一致性由 G6 强制）。
 
 **2026-11-17 两项任务集成审查**：495→515 = 工作台回归 20 项；515→516 = 逐行计价覆盖集成回归 1 项。审查发现原 top-40 仅覆盖 Qwen 27 类中的 4 类及 V4.1 51 类中的 3 类，新增 `cost.row_prices` 全行计价摘要，透视与 CSV 优先使用该字段；原 `cost.roofline_points` 保留 top-40 供历史证据兼容。文档路径锚定改用 `Path.is_relative_to`。全量验收见本轮合入记录。
@@ -513,7 +622,7 @@ oracle（tests/test_v41_csa2.py）。[报告](validation/v41-csa2-indexer-202611
 Triton零累加collapse=2mh，数学最简(2m−1)h另列；norm仍保留4h+2近似惯例。
 L0新增491,520B broadcast派生缓冲，非参数；原 Engram 行/函数/公式未动。
 默认TP8/B1/ctx32768 replay：op 7,146,532,702→7,161,190,222，权重读
-−1,465,920B、激活读+1,666,880B，GPU解析下界116.152651919→116.152715012ms；
+−1,465,920B、激活读+1,672,880B，GPU解析下界116.152651919→116.152715012ms；
 known_peak +491,520B，预算/峰值完整性unknown不变。新增16项独立 oracle/回归，
 G7/G11语义未改。未执行kernel/CPU forward/GPU，部署变体、实际split与物理HBM
 仍未建模。[报告与任务书差异](validation/v41-mhc-kernels-20261112.md)。
@@ -626,7 +735,7 @@ Windows 管道 stdio 使用 ANSI 代码页 cp1252，`simverse.cli export` 在写
 通过证据。修复文件尚未提交/推送；PR #1 现有检查仍是修复前失败记录，远端重跑
 由外层执行。
 
-## 0. 当前有效状态（2026-11-10 两模型门禁轮）
+## 0. 2026-11-10 两模型门禁轮记录
 
 - **活跃目录恰两款**：`deepseek_v41_flash`、`qwen36_35b_a3b`，加绑定 Qwen3.6 的
   `dflash_qwen36_35b_a3b` DraftIR。`qwen3_30b_a3b`、`qwen3_235b_a22b`、
@@ -998,21 +1107,15 @@ Qwen3-235B-A22B 官方身份入册（HF main @8efa6172，config SHA256 0ecd5d6f�
 - **一键**：双击仓库根目录 `启动工作台.bat`（起服务+开浏览器，可选端口参数；
   重复双击=只开浏览器；`停止工作台.bat` 停止）。已实测 冷启动/已在运行/停止 三路径。
 - 测试：`py -3.12 -m pytest tests -q`
-- 工作台：`py -3.12 -m simverse.cli serve`（/ 生产、/legacy 旧视图）
+- 工作台使用 `py -3.12 -m simverse.cli serve`，首页为 `/`。
 - 必需场景：`py -3.12 -m simverse.cli run-v2`（内置默认=Qwen3.6+DFlash colocated）
-- v0.1 存档重放：`py -3.12 -m simverse.cli run`（legacy）
+- v0.1 存档使用 `py -3.12 -m simverse.cli archive run`，传入 v0.1 场景文件。
 - 证据产物（已入册 docs/evidence/）：workbench_desktop_run.png、
   workbench_mobile_run.png、run_v2_qwen36_dflash.json、ops_v2.csv、
   trace_v2.csv、report_v2.html（历史轮）；A 组轮：
   run_v2_qwen36_dflash_agroup.json、ops_v2_agroup.csv、
   trace_v2_agroup.csv、report_v2_agroup.html、workbench_ep_budget_run.png。
-- 下一工作项：V4.1 量化执行变体（Humming/SM100/emulation）、
-  稀疏 MLA 专门 decode/SM100 执行变体、MoE 部署变体（MegaMoE/DSpark 草稿 MoE）、
-  Engram DP 分片交换路径（或显式永久登记单副本口径）；Qwen3.6 MTP
-  模型级执行验证；两款主模型 CPU forward 与 GPU 实测；DFlash 服务端集成/
-  运行时池尺寸；可分配预算 G-D7；G-D4/G-C2 prefill/verify 形状域；
-  G-C4 单请求超前 → M17；
-  V09b 三方对账。历史 235B MoE 蒸馏仅作归档研究，不再是产品优先项。
+- 当前缺口与交付次序见 [待开发计划](../ROADMAP.md)。
 
 
 ## 2026-11-10 产品范围收敛

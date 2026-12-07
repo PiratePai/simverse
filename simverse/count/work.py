@@ -79,13 +79,16 @@ def _rope_row(toks: int, heads: int, width: int, rotary: int, b_act: float):
 
 
 def gqa_layer_rows(stage: str, li: int, layer: LayerIR, B: int, S: int, Q: int,
-                   h: int, quant: dict, tp: int = 1) -> List[OpRow]:
+                   h: int, quant: dict, tp: int = 1, *,
+                   replicate_full_kv: bool = False) -> List[OpRow]:
+    from ..lowering.parallel import attention_shard_rule
+
     attn = layer.attn
+    shard = attention_shard_rule(attn, tp, replicate_full_kv=replicate_full_kv)
     b_w, b_a, b_kv = quant["dense_w"] / 8, quant["act"] / 8, quant["kv"] / 8
-    heads_c = attn.heads // tp
-    # KV 头 per-rank（vLLM QKVParallelLinear：kvh≥tp → kvh/tp；kvh<tp → 复制）
-    kv_heads_c = attn.kv_heads // tp if attn.kv_heads >= tp else attn.kv_heads
-    kv_replicated = attn.kv_heads < tp
+    heads_c = shard.heads_per_rank
+    kv_heads_c = shard.kv_heads_per_rank
+    kv_replicated = shard.kv_replicated
     T = B * Q
     win = attn.sliding_window
     rows: List[OpRow] = []
@@ -96,7 +99,7 @@ def gqa_layer_rows(stage: str, li: int, layer: LayerIR, B: int, S: int, Q: int,
         shape=f"[{T},{ic}]@[{ic},{oc}]{note}")
     # q_proj（output_gated: 输出 2×，gate 与 query 同投影）；列切 /tp
     rows.append(gemm("q_proj", h, attn.q_out // tp))
-    # k/v_proj：kvh≥tp 列切 kvh/tp；kvh<tp 复制全量（每 rank 同字节）
+    # k/v_proj：列切或按已选 KV 头复制方案计每 rank 字节。
     kv_note = "（KV 头复制）" if kv_replicated else ""
     rows.append(gemm("k_proj", h, kv_heads_c * attn.head_dim, kv_note))
     rows.append(gemm("v_proj", h, kv_heads_c * attn.head_dim, kv_note))
@@ -1004,6 +1007,8 @@ def build_model_work(model: ModelIR, stage: str, B: int, ctx: int, queries: int,
     decode 的 split-KV 调度器移植需要；缺失时 v41 decode 行显式拒绝
     （未知不得默认）。
     """
+    from ..lowering.parallel import local_moe_experts
+
     h = model.hidden
     S, Q = (0, ctx) if prefill else (ctx, queries)
     rows: List[OpRow] = []
@@ -1025,21 +1030,12 @@ def build_model_work(model: ModelIR, stage: str, B: int, ctx: int, queries: int,
             if layer.moe is not None and layer.moe.experts:
                 require_divisible_ep(layer.moe.experts, ep)
 
-    def _local_experts(layer):
-        if plan is not None:
-            return plan.moe_local_experts(layer, rank) or None
-        if layer.moe is None or not layer.moe.experts:
-            return None
-        if ep == 1:
-            return layer.moe.experts
-        base, rem = divmod(layer.moe.experts, ep)
-        return base + (1 if rank < rem else 0)
-
     # R25：FlashMLA 注意力核的每步/每层型一次性核归层——SWA 窗口索引每步
     # 一次（全体层共享同 spec 组的元数据构建，记在第 0 层）；调度器元数据
     # 每层型（compress_ratio 去重值）每步一次（记在各型首层）
     prev_ratio = object()          # 哨兵：首个 CSA2 层必为其型首层
     first_csa2 = True
+    replicate_full_kv = plan.replicate_full_kv if plan is not None else False
     for layer in model.layers:
         li = layer.index
         type_first = False
@@ -1051,7 +1047,8 @@ def build_model_work(model: ModelIR, stage: str, B: int, ctx: int, queries: int,
         if layer.kind == MLA_CSA2:
             first_csa2 = False
         if layer.kind in (FULL, SLIDING) and layer.attn:
-            rows += gqa_layer_rows(stage, li, layer, B, S, Q, h, quant, tp)
+            rows += gqa_layer_rows(stage, li, layer, B, S, Q, h, quant, tp,
+                                   replicate_full_kv=replicate_full_kv)
         elif layer.kind == LINEAR and layer.linear:
             rows += gdn_layer_rows(stage, li, layer, B, Q, h, quant, prefill, tp)
         elif layer.kind == MLA and layer.mla:
@@ -1065,7 +1062,7 @@ def build_model_work(model: ModelIR, stage: str, B: int, ctx: int, queries: int,
                                    attn_step_first=step_first)
         T = B * Q
         rows += ffn_or_moe_rows(stage, li, layer, T, h, quant, tp=tp, ep=ep,
-                                local_experts=_local_experts(layer),
+                                local_experts=local_moe_experts(layer, tp, ep, rank, plan=plan),
                                 route=moe_route, quant_recipe=quant_recipe,
                                 act_recipe=act_recipe)
         if layer.kind == MLA_CSA2 and hc_spec:

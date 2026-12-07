@@ -12,12 +12,11 @@
  *  - Roofline 优先消费后端峰值/带宽元数据（有则画规格上界与有效成本上界），
  *    无则明确“计算上界元数据未提供”，不硬编码 FP8/坐标范围；
  *  - M06 显存逐端（target/draft/各 rank）展示，四态区分，detail 非 Metric；
- *  - CSV 走 RFC 4180 标准转义（static/csv.js），与 CLI 同语义。*/
+ *  - CSV 由服务端复用 CLI 序列化函数，从已有结果导出。*/
 (function () {
   'use strict';
   var state = {
-    catalog: null, bundle: null, selectedRowKey: null,
-    matrixRuns: {}, scenarioOf: null, matrixRunning: false,
+    catalog: null, bundle: null, matrixRunning: false, latestRunRequest: 0,
     auditReport: null, auditSetId: null
   };
   var $ = function (id) { return document.getElementById(id); };
@@ -153,7 +152,81 @@
       renderMatrixHead();
       renderProfileAudit(cat.profile_audit || []);
       syncControls();
+      // R10d 共享预设：目录自带的 v0.2 预设（与 CLI/目录 API 同源）填入
+      // 选择器；用户尚未改动过控件时默认载入共享默认预设。异步目录加载
+      // 完成时不得覆盖用户已明确选择或已载入的场景。
+      var ps = $('sel-preset');
+      if (ps) {
+        ps.innerHTML = '<option value="">（自由配置 · 不用预设）</option>';
+        (cat.scenarios || []).forEach(function (item) {
+          var o = document.createElement('option');
+          o.value = item.id;
+          o.textContent = item.name + '（' + item.id + '）';
+          ps.appendChild(o);
+        });
+        if (!state.userTouched && !state.preset) {
+          var hasDefault = (cat.scenarios || []).some(function (s) {
+            return s.id === 'qwen36_dflash_default';
+          });
+          if (hasDefault) selectPreset('qwen36_dflash_default');
+        }
+      }
     }).catch(function (e) { setStatus('能力目录加载失败：' + e, true); });
+  }
+
+  // ---------- 共享预设（R10d）：与 CLI/目录 API 同一份默认输入 ----------
+  function selectPreset(id) {
+    if (!state.catalog || !state.catalog.scenarios) return;
+    var hit = state.catalog.scenarios.filter(function (s) { return s.id === id; })[0];
+    if (!hit) return;
+    state.preset = JSON.parse(JSON.stringify(hit.scenario));
+    $('sel-preset').value = hit.id;
+    state.userTouched = true;   // 显式载入 = 用户选择；后续目录刷新不覆盖
+    applyPresetToControls(state.preset);
+    setStatus('已载入共享预设 ' + hit.id + '（digest ' +
+      String(hit.scenario_digest).slice(0, 19) + '…）；运行按预设原样提交', false);
+  }
+
+  function applyPresetToControls(sc) {
+    function setSel(id, val) {
+      var el = $(id);
+      if (el === null || val === undefined || val === null) return;
+      el.value = String(val);
+      if (el.value !== String(val) && el.options.length) {
+        // 值不在选项内（如非标准 ctx）→ 保底加一项，不静默换成别的值
+        var o = document.createElement('option');
+        o.value = String(val); o.textContent = String(val);
+        el.appendChild(o); el.value = String(val);
+      }
+    }
+    setSel('sel-model', sc.model_id);
+    setSel('sel-method', sc.method_id);
+    setSel('sel-deploy', sc.deployment.mode);
+    setSel('sel-target-dev', sc.deployment.target_device);
+    setSel('sel-tp', sc.deployment.target_tp);
+    setSel('sel-ep', (sc.deployment.target_ep === sc.deployment.target_tp
+      && sc.deployment.target_tp > 1) ? 'tp' : '1');
+    setSel('sel-draft-dev', sc.deployment.draft_device);
+    setSel('inp-ctx', sc.workload.ctx_tokens);
+    setSel('inp-batch', sc.workload.batch);
+    setSel('inp-blk', sc.block_size);
+    if (sc.acceptance && sc.acceptance.kind === 'geometric') {
+      setSel('sel-acc', sc.acceptance.alpha);
+    } else if (sc.acceptance && sc.acceptance.kind === 'committed_mean') {
+      setSel('sel-acc', 'mean2');
+    } else if (sc.acceptance && sc.acceptance.kind === 'dynamic_k') {
+      setSel('sel-acc', 'dynk');
+    }
+    syncControls();
+  }
+
+  function clearPreset() {
+    // 用户改动任一控件 → 脱离预设模式：此后按控件自由组场景（digest 不
+    // 再与预设对齐，name 回到 workbench-* 命名）。
+    if (!state.preset) return;
+    state.preset = null;
+    var ps = $('sel-preset');
+    if (ps) ps.value = '';
   }
 
   // ---------- 控件联动（镜像后端硬事实；不臆测无法提前判定的组合） ----------
@@ -253,6 +326,20 @@
   }
 
   function currentScenario(over) {
+    // 预设模式（R10d）：目录载入的 v0.2 预设原样为底——字段不重拼，
+    // 场景 digest 与 CLI/目录 API 提交完全一致；仅显式覆盖（矩阵/扫描
+    // 变体）在预设之上做同 backend variant 的 dict 合并。
+    if (state.preset) {
+      var p = JSON.parse(JSON.stringify(state.preset));
+      if (over) {
+        Object.keys(over).forEach(function (k) {
+          if (over[k] && typeof over[k] === 'object' && p[k] &&
+              typeof p[k] === 'object') Object.assign(p[k], over[k]);
+          else p[k] = over[k];
+        });
+      }
+      return p;
+    }
     var accSel = $('sel-acc').value;
     var acceptance;
     if (accSel === 'mean2') acceptance = { kind: 'committed_mean', mean: 2.0 };
@@ -360,7 +447,7 @@
     }).then(function (r) {
       return r.json().then(function (j) {
         if (!r.ok) throw new Error(j && j.error ? j.error : ('HTTP ' + r.status));
-        return restoreBig(j);
+        return j;
       }, function () {
         throw new Error('HTTP ' + r.status + '（响应非 JSON）');
       });
@@ -369,10 +456,10 @@
 
   function doRun() {
     var sc = currentScenario();
-    state.scenarioOf = sc;
-    $('btn-run').disabled = true;
+    var requestId = ++state.latestRunRequest;
     setStatus('运行中… ' + sc.model_id + ' × ' + sc.method_id);
-    runScenario(sc).then(function (b) {
+    return runScenario(sc).then(function (b) {
+      if (requestId !== state.latestRunRequest) return;
       var err = bundleError(b);
       if (err) {
         setStatus('运行被拒绝（后端判定）：' + esc(err), true);
@@ -385,8 +472,10 @@
           ? ' · 独立记录条件对照 + 解析回退（非生产校准）·' : ' · 全部数字 T0 解析估算（Q2）·') +
         ' 接受率为假设输入（Q8）');
     }).catch(function (e) {
-      setStatus('运行失败：' + esc(e.message), true);
-    }).finally(function () { $('btn-run').disabled = false; });
+      if (requestId === state.latestRunRequest) {
+        setStatus('运行失败：' + esc(e.message), true);
+      }
+    });
   }
 
   // ---------- render bundle ----------
@@ -395,7 +484,7 @@
   function reason(b, id) { var m = metric(b, id); return m && m.reason ? m.reason : null; }
 
   function renderBundle() {
-    var b = state.bundle;
+    var b = restoreBig(state.bundle);  // 仅展示使用 Number，导出沿用服务端的精确整数。
     var tpot = val(b, 'M01_tpot_analytical');
     var tpotReason = reason(b, 'M01_tpot_analytical');
     $('kpi-tpot').textContent = tpot !== null ? fmt(tpot, 'ms', 4) : '未知';
@@ -536,9 +625,9 @@
   }
   function rooflineIndex(b) {
     var idx = {};
-    var rc = (b.cost || {}).record_cost;
-    ((rc && rc.matched ? rc.selected_row_prices : null)
-      || ((b.cost || {}).row_prices) || ((b.cost || {}).roofline_points) || []).forEach(function (p) {
+    var cost = b.cost || {};
+    var selection = cost.selection || {};
+    (selection.selected_row_prices || cost.row_prices || cost.roofline_points || []).forEach(function (p) {
       idx[p.row_id] = p;
     });
     return idx;
@@ -608,7 +697,6 @@
         '<span class="dag-badge ' + (a.kv_read + a.state_read > 0 ? 'mem' : 'cmp') +
         '">' + (a.flops / 1e6).toFixed(1) + ' MF</span></div>';
       var activate = function () {
-        state.selectedRowKey = a.op;
         $('row-detail-panel').open = true;
         renderInspector(a);
         list.querySelectorAll('.dag-node').forEach(function (n2) {
@@ -623,11 +711,9 @@
       list.appendChild(node);
     });
     if (aggs.length) {
-      state.selectedRowKey = aggs[0].op;
       renderInspector(aggs[0]);
       list.firstChild.classList.add('active');
     } else {
-      state.selectedRowKey = null;
       $('inspector').innerHTML = '<p>无账本行。</p>';
       $('roofline-coord').textContent = '–';
     }
@@ -738,9 +824,8 @@
   function drawRoofline(row) {
     var svg = $('roofline-svg');
     var b = state.bundle;
-    var rc = (b.cost || {}).record_cost;
-    var pts = (rc && rc.matched ? rc.selected_roofline_points : null)
-      || (b.cost && b.cost.roofline_points) || [];
+    var cost = b.cost || {};
+    var pts = (cost.selection || {}).selected_roofline_points || cost.roofline_points || [];
     var ptIdx = rooflineIndex(b);
     var repId = row ? rowKey(row) : null;
     var pt = repId ? ptIdx[repId] : null;
@@ -856,17 +941,21 @@
   // ---------- timeline（事件来自 execution.rounds，含依赖） ----------
   function renderTimeline(b) {
     var rc = (b.cost || {}).record_cost;
-    var execution = ((b.cost || {}).selection || {}).execution || b.execution;
+    var execution = ((b.cost || {}).selection || {}).execution
+      || (rc && rc.selected_execution) || b.execution;
     var rounds = (execution && execution.rounds) || [];
-    var evs = (rounds[0] && rounds[0].events) || [];
+    var round = rounds[0] || {};
+    var evs = round.events || [];
     var el = $('timeline');
     if (!evs.length) {
-      el.innerHTML = '<div class="unknown-note">无事件（baseline 或接受分布未知：'
-        + (execution && execution.note || '') + '）</div>';
+      $('tl-summary').title = round.reason || '';
+      el.innerHTML = '<div class="unknown-note">无事件：'
+        + esc(round.reason || (execution && execution.note) || '未知') + '</div>';
       $('tl-summary').textContent = '–';
       return;
     }
-    var total = evs[evs.length - 1].start_ms + evs[evs.length - 1].t_ms;
+    var total = round.t_round_ms;
+    var unpriced = evs.filter(function (e) { return e.t_ms == null; });
     var lanes = { draft: [], link: [], target: [], commit: [] };
     evs.forEach(function (e) { (lanes[e.role] || lanes.target).push(e); });
     var colors = { draft: '#0d9488', link: '#7c3aed', target: '#2563eb',
@@ -882,8 +971,10 @@
             'justify-content:center;color:#94a3b8;font-size:11px">（本部署无此轨事件）</div>';
         }
         lane.forEach(function (e) {
+          if (e.t_ms == null || !total) return;
+          var start = e.start_ms == null ? e.start_lower_bound_ms : e.start_ms;
           var l = Math.max(1.2, e.t_ms / total * 100);
-          var off = e.start_ms / total * 100;
+          var off = start / total * 100;
           html += '<div class="tl-seg" title="' + esc(e.event_id) + ' ← ' +
             esc((e.depends_on || []).join(',')) + '" style="position:absolute;left:' +
             off + '%;width:' + l + '%;background:' + colors[e.role] + '">' +
@@ -891,10 +982,20 @@
         });
         html += '</div></div>';
       });
+    if (unpriced.length) {
+      html += '<div class="unknown-note">' + unpriced.map(function (e) {
+        return '<span title="' + esc(e.reason || '') + '">' +
+          esc(e.stage) + '（未计价）</span>';
+      }).join(' · ') + '</div>';
+    }
     el.innerHTML = html;
     var en = val(b, 'M03_E_N');
-    $('tl-summary').textContent = (rc && rc.matched ? '记录条件对照 · ' : '') + 'T_round=' + fmt(total, 'ms', 3) +
-      '（串行：阶段和=墙钟）· E[N]=' + fmt(en, '', 2) + ' · 事件依赖可追溯（悬停查看）';
+    var summary = $('tl-summary');
+    var basis = round.timing_complete === false || unpriced.length
+      ? '已计价阶段下界 ' : '串行轮耗时 ';
+    summary.textContent = (rc && rc.matched ? '记录条件对照 · ' : '') +
+      basis + fmt(total, 'ms', 3) + ' · E[N]=' + fmt(en, '', 2);
+    summary.title = round.reason || '';
   }
 
   // ---------- evidence drawer ----------
@@ -920,13 +1021,6 @@
           fallback_reasons:g.fallback_reasons, ownership:g.ownership}, null, 2)) + '</pre></details></td></tr>';
     });
     $('cost-groups-body').innerHTML = html + '</table></div>';
-  }
-
-  function exportGroups() {
-    if (!state.bundle) return;
-    var cols = ['stage','role','group','primitive','analytic_ms','selected_ms','source','timing_boundary','basis'];
-    var rows = ((state.bundle.cost || {}).groups || []);
-    download('simverse-cost-groups.csv', window.simverseCsv.toCsv(cols, rows), 'text/csv');
   }
 
   function renderRecordCosts(b) {
@@ -1252,13 +1346,11 @@
     return runScenario(cellScenario(deploy, method)).then(function (b) {
       var err = bundleError(b);
       if (err) {
-        state.matrixRuns[deploy + '-' + method] = b;
         td.className = 'mx-cell bad';
         td.textContent = '不支持/失败';
         td.title = '后端拒绝：' + err;
         return;
       }
-      state.matrixRuns[deploy + '-' + method] = b;
       var tpot = val(b, 'M01_tpot_selected');
       if (tpot === null) tpot = val(b, 'M01_tpot_analytical');
       var sp = metric(b, 'M02_speedup_selected') || metric(b, 'M02_speedup_vs_baseline');
@@ -1362,69 +1454,71 @@
     a.href = URL.createObjectURL(b); a.download = name; a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
   }
+  function setExportError(message) {
+    var el = $('export-status');
+    el.textContent = message;
+    el.hidden = !message;
+  }
   function exportJson() {
-    if (!state.bundle) { setStatus('先运行一次再导出。', true); return; }
+    if (!state.bundle) { setExportError('先运行一次再导出。'); return; }
+    setExportError('');
     download('simverse-run-' + state.bundle.manifest.run_id.slice(7, 19) + '.json',
       JSON.stringify(state.bundle, null, 1));
   }
-  function exportCsv() {
-    if (!state.bundle) { setStatus('先运行一次再导出。', true); return; }
-    var rows = targetRows(state.bundle);
-    var cols = ['stage', 'layer', 'op', 'flops', 'weight_read',
-      'weight_read_expected', 'act_read', 'act_write', 'kv_read', 'kv_write',
-      'state_read', 'state_write', 'weight_capacity', 'statistic', 'formula',
-      't_ms', 'bound', 'shape'];
-    // t_ms/bound 从完整逐行计价按 row_id 关联；旧结果兼容 top-40。
-    var ptIdx = rooflineIndex(state.bundle);
-    var recordCosts = (state.bundle.cost || {}).record_cost;
-    var useRecords = !!recordCosts;
-    if (useRecords) {
-      ptIdx = {};
-      (recordCosts.selected_row_prices || []).forEach(function (p) { ptIdx[p.row_id] = p; });
-    }
-    if (useRecords) cols = cols.concat(['analytic_t_ms', 'record_t_ms', 'cost_source', 'record_refs', 'fallback_reason']);
-    var records = rows.map(function (r) {
-      var p = ptIdx[rowKey(r)] || {};
-      var o = {}; cols.forEach(function (c) { o[c] = r[c]; });
-      o.t_ms = p.t_ms !== undefined ? p.t_ms : '';
-      o.bound = p.bound !== undefined ? p.bound : '';
-      if (useRecords) {
-        o.analytic_t_ms = p.analytic_ms !== undefined ? p.analytic_ms : '';
-        o.record_t_ms = p.t_ms !== undefined ? p.t_ms : '';
-        o.cost_source = p.cost_source || '';
-        o.record_refs = (p.record_refs || []).join(';');
-        o.fallback_reason = p.fallback_reason || '';
-      }
-      return o;
+  function exportCsv(kind) {
+    var bundle = state.bundle;
+    if (!bundle) { setExportError('先运行一次再导出。'); return; }
+    setExportError('');
+    var name = kind === 'groups' ? 'simverse-cost-groups.csv'
+      : 'simverse-ops-' + bundle.manifest.run_id.slice(7, 19) + '.csv';
+    return fetch('/api/v2/export/' + kind, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bundle)
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then(function (text) {
+      download(name, text, 'text/csv');
+    }).catch(function (e) {
+      setExportError('CSV 导出失败：' + e.message);
     });
-    download('simverse-ops-' + state.bundle.manifest.run_id.slice(7, 19) + '.csv',
-      window.simverseCsv.toCsv(cols, records), 'text/csv');
   }
 
   // ---------- wire ----------
+  // 控件改动 = 用户明确选择：置 userTouched（异步目录加载不覆盖）并脱离
+  // 预设模式（自由配置；不再按预设原样提交）。预设选择器本身除外。
   ['sel-model', 'sel-method', 'sel-deploy', 'sel-target-dev', 'sel-tp',
     'sel-ep', 'sel-draft-dev', 'inp-ctx', 'inp-batch', 'sel-acc', 'inp-blk',
-    'sel-prec', 'inp-budget', 'inp-draft-budget', 'inp-overhead', 'sel-record-cost'
+    'sel-prec', 'inp-budget', 'inp-draft-budget', 'inp-overhead', 'sel-record-cost', 'sel-profile'
   ].forEach(function (id) {
-    $(id).addEventListener('change', syncControls);
+    $(id).addEventListener('change', function () {
+      state.userTouched = true;
+      clearPreset();
+      syncControls();
+    });
+  });
+  $('sel-preset').addEventListener('change', function () {
+    if (this.value) selectPreset(this.value);
+    else { state.preset = null; syncControls(); }
   });
   $('btn-run').addEventListener('click', doRun);
   $('btn-matrix').addEventListener('click', runMatrix);
   $('btn-sweep').addEventListener('click', runSweep);
   $('btn-export-json').addEventListener('click', exportJson);
-  $('btn-export-csv').addEventListener('click', exportCsv);
+  $('btn-export-csv').addEventListener('click', function () { exportCsv('ops'); });
+  $('btn-export-groups').addEventListener('click', function () { exportCsv('groups'); });
   $('btn-export-audit').addEventListener('click', exportAudit);
-  $('btn-export-groups').addEventListener('click', exportGroups);
   loadCatalog();
 
   // 浏览器验收钩子（仅 ?testhook=1 时暴露；不影响正常运行）
   if (/[?&]testhook=1/.test(location.search)) {
     window.__wb = {
       state: state, currentScenario: currentScenario, syncControls: syncControls,
-      runCell: runCell, runMatrix: runMatrix, runSweep: runSweep,
+      doRun: doRun, runCell: runCell, runMatrix: runMatrix, runSweep: runSweep,
       renderBundle: renderBundle, renderInspector: renderInspector,
       renderMemory: renderMemory, drawRoofline: drawRoofline,
-      classifyMem: classifyMem, aggOp: aggOp, bundleError: bundleError
+      classifyMem: classifyMem, aggOp: aggOp, bundleError: bundleError,
+      selectPreset: selectPreset, applyPresetToControls: applyPresetToControls
     };
   }
 })();

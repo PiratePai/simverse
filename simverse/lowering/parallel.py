@@ -19,7 +19,7 @@ simverse/validation/registry.py 的 ev-vllm-parallel-recipe）：
     dense MLP 配方 inter/tp（需 shared_inter % tp==0，否则 L127 raise）；
     shared_expert_gate = ReplicatedLinear(h,1)（L205）。
   * full attention（qwen3_next.py Qwen3NextAttention L302-315）：
-    heads/tp；kvh ≥ tp → kvh/tp 切分（要求 kvh%tp==0），kvh < tp → 整组
+    heads/tp；kvh ≥ tp → kvh/tp 切分（要求 kvh%tp==0），kvh < tp → 单头跨 rank
     复制（要求 tp%kvh==0）；o_proj 行切。
   * GDN 线性注意力（mamba/gdn/qwen_gdn_linear_attn.py L753-838）：
     in_proj_qkvz 列切（(2·key_dim+2·value_dim)/tp）、in_proj_ba 列切
@@ -43,7 +43,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from ..model_ir.schema import AttentionIR, DraftIR, LayerIR, LinearAttnIR, ModelIR
+from ..model_ir.schema import AttentionIR, DraftIR, LayerIR, LinearAttnIR, ModelIR, MoeIR
 
 VLLM_PARALLEL_PIN = "vllm@dc74b8cbbbe3dbb9399fe369757d63defd614cc2"
 RECIPE_ID = "vllm-fusedmoe-tp-ep-v1"
@@ -58,6 +58,12 @@ class MoEShardRule:
     remainder: int              # E % ep：前 remainder 个 rank 各 +1
     inter_per_rank: int         # 每专家 intermediate（EP=inter；TP=inter/tp）
 
+    @classmethod
+    def from_layer(cls, moe: MoeIR, tp: int, ep: int) -> MoEShardRule:
+        base, remainder = divmod(moe.experts, ep)
+        return cls(ep != 1, moe.experts, base, remainder,
+                   moe.intermediate if ep != 1 else moe.intermediate // tp)
+
     def local_experts(self, rank: int) -> int:
         if not self.ep_enabled:
             return self.experts_total     # TP：每 rank 全部专家（inter 分片）
@@ -69,7 +75,7 @@ class AttnShardRule:
     """GQA/SLIDING 层 per-rank 注意力几何。"""
     heads_per_rank: int
     kv_heads_per_rank: int
-    kv_replicated: bool         # kvh < tp → 每 rank 全量 KV 头
+    kv_replicated: bool         # kvh < tp → 每个 KV 头由多个 rank 持有
 
     @property
     def kv_note(self) -> str:
@@ -123,7 +129,9 @@ def _gdn_rule(g: LinearAttnIR, tp: int) -> GDNShardRule:
         conv_dim=g.qkv_out // tp)
 
 
-def _attn_rule(a: AttentionIR, tp: int) -> AttnShardRule:
+def attention_shard_rule(a: AttentionIR, tp: int, *,
+                         replicate_full_kv: bool = False) -> AttnShardRule:
+    """Resolve per-rank attention geometry for an engine tensor-parallel group."""
     if a.heads % tp:
         raise ValueError(f"TP{tp} 不整除 Q 头数 {a.heads}")
     if a.kv_heads >= tp:
@@ -132,7 +140,9 @@ def _attn_rule(a: AttentionIR, tp: int) -> AttnShardRule:
         return AttnShardRule(a.heads // tp, a.kv_heads // tp, False)
     if tp % a.kv_heads:
         raise ValueError(f"TP{tp} 不整除 KV 头组 {a.kv_heads}（复制约束）")
-    return AttnShardRule(a.heads // tp, a.kv_heads, True)
+    # vLLM QKVParallelLinear 在 TP > Hkv 时每 rank 持一个 KV 头。
+    # 非 CUDA 条件档和历史模型可保留其全量复制假设。
+    return AttnShardRule(a.heads // tp, a.kv_heads if replicate_full_kv else 1, True)
 
 
 @dataclass(frozen=True)
@@ -152,6 +162,7 @@ class ParallelPlan:
     implementation_id: str = RECIPE_ID
     source_pin: str = VLLM_PARALLEL_PIN
     notes: Tuple[str, ...] = ()
+    replicate_full_kv: bool = False
 
     @property
     def valid(self) -> bool:
@@ -160,7 +171,7 @@ class ParallelPlan:
     def attn_rule(self, layer: LayerIR) -> Optional[AttnShardRule]:
         if layer.attn is None:
             return None
-        return _attn_rule(layer.attn, self.tp)
+        return attention_shard_rule(layer.attn, self.tp, replicate_full_kv=self.replicate_full_kv)
 
     def gdn_rule(self, layer: LayerIR) -> Optional[GDNShardRule]:
         if layer.linear is None:
@@ -195,8 +206,19 @@ class ParallelPlan:
         }
 
 
+def local_moe_experts(layer: LayerIR, tp: int, ep: int, rank: int, *,
+                      plan: Optional[ParallelPlan] = None) -> Optional[int]:
+    if layer.moe is None or not layer.moe.experts:
+        return None
+    rule = plan.moe_rule(layer) if plan is not None else None
+    if rule is None:
+        rule = MoEShardRule.from_layer(layer.moe, tp, ep)
+    return rule.local_experts(rank)
+
+
 def validate_parallel(model: ModelIR, tp: int, ep: int = 1,
-                      draft: Optional[DraftIR] = None) -> ParallelPlan:
+                      draft: Optional[DraftIR] = None, *,
+                      replicate_full_kv: bool = False) -> ParallelPlan:
     """判定 (tp, ep) 组合对 model（及可选 colocated draft）是否合法。
 
     返回 ParallelPlan；非法时不抛错（plan.errors 携带原因），由调用方
@@ -217,7 +239,7 @@ def validate_parallel(model: ModelIR, tp: int, ep: int = 1,
     for layer in model.layers:
         if layer.attn is not None:
             try:
-                _attn_rule(layer.attn, tp)
+                attention_shard_rule(layer.attn, tp)
             except ValueError as e:
                 errors.append(f"{e}（layer {layer.index}）")
         if layer.linear is not None:
@@ -249,9 +271,6 @@ def validate_parallel(model: ModelIR, tp: int, ep: int = 1,
             if tp > moe.experts:
                 errors.append(
                     f"TP{tp} > 专家数 {moe.experts}（vLLM qwen3_next L184 拒绝）")
-            base, rem = divmod(moe.experts, ep)
-            moe_rules.append((layer.index, MoEShardRule(
-                True, moe.experts, base, rem, moe.intermediate)))
         else:
             if moe.intermediate % tp:
                 errors.append(
@@ -261,8 +280,7 @@ def validate_parallel(model: ModelIR, tp: int, ep: int = 1,
                 errors.append(
                     f"shared inter {moe.shared_intermediate} 不整除 TP{tp}"
                     "（qwen3_next L127 raise）")
-            moe_rules.append((layer.index, MoEShardRule(
-                False, moe.experts, moe.experts, 0, moe.intermediate // tp)))
+        moe_rules.append((layer.index, MoEShardRule.from_layer(moe, tp, ep if moe_ep else 1)))
     # dense FFN（mlp_only 层）同样 inter/tp
     for layer in model.layers:
         if layer.dense_inter and layer.moe is None and layer.dense_inter % tp:
@@ -285,7 +303,7 @@ def validate_parallel(model: ModelIR, tp: int, ep: int = 1,
         for layer in draft.layers:
             if layer.attn is not None:
                 try:
-                    _attn_rule(layer.attn, tp)
+                    attention_shard_rule(layer.attn, tp)
                 except ValueError as e:
                     errors.append(f"草稿 {e}（layer {layer.index}）")
             if layer.dense_inter and layer.dense_inter % tp:
@@ -302,7 +320,7 @@ def validate_parallel(model: ModelIR, tp: int, ep: int = 1,
         tp=tp, ep=ep, model_id=model.id, errors=tuple(errors),
         moe_ep_enabled=moe_ep and not errors,
         moe_layer_map=tuple(moe_rules), vocab_per_rank=vocab_per_rank,
-        notes=tuple(notes))
+        notes=tuple(notes), replicate_full_kv=replicate_full_kv)
 
 
 def plan_collective_recipe(plan: ParallelPlan, layer: LayerIR) -> str:

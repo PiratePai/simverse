@@ -6,7 +6,7 @@ busy 段，输出 TPOT（请求口径）/吞吐（窗口口径）/goodput（SLO�
 """
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 
 def request_mean_itl(emitted_ms: Sequence[float]) -> Optional[float]:
@@ -23,16 +23,21 @@ def window_token_count(emissions: Dict[str, Sequence[float]],
     return sum(1 for ts in emissions.values() for t in ts if start_ms <= t < end_ms)
 
 
+def completed_request_ids_in_window(emissions: Dict[str, Sequence[float]],
+                                    completed: Iterable[str],
+                                    start_ms: float, end_ms: float) -> Iterator[str]:
+    """Yield completed IDs with a last output in [start_ms, end_ms)."""
+    for rid in completed:
+        ts = emissions.get(rid) or ()
+        if ts and start_ms <= ts[-1] < end_ms:
+            yield rid
+
+
 def window_completed_requests(emissions: Dict[str, Sequence[float]],
                               completed: Iterable[str],
                               start_ms: float, end_ms: float) -> int:
     """窗口内完成的请求数（完成=最后一个 emission 在窗口内且请求已完结）。"""
-    n = 0
-    for rid in completed:
-        ts = emissions.get(rid) or ()
-        if ts and start_ms <= ts[-1] < end_ms:
-            n += 1
-    return n
+    return sum(1 for _ in completed_request_ids_in_window(emissions, completed, start_ms, end_ms))
 
 
 def throughput_tokens_per_ms(emissions: Dict[str, Sequence[float]],
@@ -48,8 +53,8 @@ def throughput_tokens_per_ms(emissions: Dict[str, Sequence[float]],
         return None
     if count_basis == "token_events":
         return window_token_count(emissions, start_ms, end_ms) / wall
-    toks = sum(len(emissions.get(rid) or ()) for rid in completed
-               if (emissions.get(rid) or () and start_ms <= emissions[rid][-1] < end_ms))
+    toks = sum(len(emissions[rid])
+               for rid in completed_request_ids_in_window(emissions, completed, start_ms, end_ms))
     return toks / wall
 
 
@@ -65,10 +70,8 @@ def goodput_tokens_per_ms(emissions: Dict[str, Sequence[float]],
     if wall <= 0:
         return None
     toks = 0
-    for rid in completed:
-        ts = emissions.get(rid) or ()
-        if not (ts and start_ms <= ts[-1] < end_ms):
-            continue
+    for rid in completed_request_ids_in_window(emissions, completed, start_ms, end_ms):
+        ts = emissions[rid]
         itl = request_mean_itl(ts)
         # N≤1 的请求平均间隔不适用：单 token 请求无间隔约束，视为满足
         if itl is None or itl <= slo_itl_max_ms:
@@ -79,9 +82,9 @@ def goodput_tokens_per_ms(emissions: Dict[str, Sequence[float]],
 def busy_integral(segments: Sequence[Tuple[float, float]]) -> float:
     """资源 busy 时间积分：区间并集（同资源重叠不双计，V08 反例）。"""
     if not segments:
-        return 0.0
+        return 0
     segs = sorted(segments)
-    total = 0.0
+    total = 0
     cur_s, cur_e = segs[0]
     for s, e in segs[1:]:
         if s > cur_e:

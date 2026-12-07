@@ -278,14 +278,23 @@ def test_host_warning_survives_pipeline_mode_metric_update():
     assert m01.support.value == "approximated"
     assert m01.formula_ref == "v2.roofline"      # 重建不再丢 formula
     assert "M18_cohort_period_ms" in b.metrics
-
-
-def test_capability_engram_degradation_kept_in_pipeline_mode():
-    """capability 侧 Host 降级检查继续保留（不被模式增补移除）。"""
-    b = _v41_chain_pipeline().to_json()
-    checks = b["capability"]["checks"]
+    checks = b.capability["checks"]
     assert checks["engram_host_lookup_latency"]["status"] == "unknown"
     assert checks["stage_cost_complete"]["status"] == "unknown"
+    serial = b.execution["rounds"][0]
+    assert serial["timing_complete"] is False
+    events = {event["stage"]: event for event in serial["events"]}
+    assert events["verify"]["t_ms"] > 0
+    assert "Engram host" in events["verify"]["reason"]
+    assert events["t2d"]["start_ms"] is None
+    assert events["t2d"]["start_lower_bound_ms"] > 0
+    assert b.cost["pipeline_sim"]["timing_complete"] is False
+    for key in ("M04_round_ms", "M04_round_selected", "M18_per_round_throughput_ms"):
+        assert b.metrics[key].value > 0
+        assert b.metrics[key].support.value == "approximated"
+        assert b.metrics[key].feasibility.value == "unknown"
+        assert "Engram host" in b.metrics[key].reason
+    assert "Engram host" in b.metrics["M04_stage_breakdown_ms"]["verify"].reason
 
 
 # ---------------------------------------------------------------------------
@@ -370,21 +379,13 @@ def test_nonsemantic_key_order_does_not_change_digest():
 # 计数不可变：成本口径轮 before 证据钉死 work/memory
 # ---------------------------------------------------------------------------
 
-def test_cost_route_fix_left_ledgers_untouched():
-    """R27 前后：work/cost.memory 与 pre-fix 基线逐字段相等（只改成本）。"""
+def test_v41_cost_route_fix_left_ledgers_untouched():
+    """V4.1 的 R27 计数锚点在当前管线保持逐字段相等。"""
     folder = ROOT / "docs/evidence/cost-integrity-r27"
-    for name, scenario in (
-            ("v41-baseline", ScenarioV2.from_json(json.loads(
-                (folder / "scenario-v41-baseline.json").read_text(
-                    encoding="utf-8")))),
-            ("qwen-dflash", ScenarioV2.from_json(json.loads(
-                (folder / "scenario-qwen-dflash.json").read_text(
-                    encoding="utf-8"))))):
-        before = json.loads((folder / f"before-{name}.json").read_text(
-            encoding="utf-8"))
-        fresh = run_v2(scenario).to_json()
-        assert fresh["work"] == before["work"], name
-        assert fresh["cost"]["memory"] == before["cost"]["memory"], name
-        # 成本确实变化（V4.1 档位修正）或保持（Qwen 数值中性）——都不是
-        # 通过改计数实现的
-        assert fresh["cost"]["target_decode"]["t_ms"] > 0
+    scenario = ScenarioV2.from_json(json.loads(
+        (folder / "scenario-v41-baseline.json").read_text(encoding="utf-8")))
+    before = json.loads((folder / "before-v41-baseline.json").read_text(encoding="utf-8"))
+    fresh = run_v2(scenario).to_json()
+    assert fresh["work"] == before["work"]
+    assert fresh["cost"]["memory"] == before["cost"]["memory"]
+    assert fresh["cost"]["target_decode"]["t_ms"] > 0

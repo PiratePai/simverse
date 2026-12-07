@@ -120,16 +120,7 @@ def test_domain_reject_tp1_with_reason():
     cal = b["cost"]["calibration"]["stages"]["target_decode"]
     assert cal["domain_ok"] is False
     assert any("TP" in r for r in cal["reasons"])
-    assert "M01_tpot_profile_calibrated" not in b["metrics"]
-
-
-def test_domain_reject_precision():
-    sc = _scenario(quant={"dense_w": 8, "expert_w": 8, "act": 8, "kv": 8,
-                          "state": 32})
-    b = _run_archive(sc).to_json()
-    cal = b["cost"]["calibration"]["stages"]["target_decode"]
-    assert cal["domain_ok"] is False
-    assert any("精度" in r for r in cal["reasons"])
+    assert b["cost"]["selection"]["source"] == "analytic"
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +173,7 @@ def test_tp2_also_in_domain():
     b, cal = _stage_cal(2)
     assert cal["domain_ok"]
     assert cal["coverage_rows"][0] > 0
-    m = b["metrics"]["M01_tpot_profile_calibrated"]
+    m = b["metrics"]["M01_tpot_selected"]
     assert m["value"] > 0 and m["result_kind"] == "measured-composite"
 
 

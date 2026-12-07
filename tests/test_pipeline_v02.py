@@ -49,7 +49,7 @@ def test_dflash_plan_semantics_bound_to_pinned_source():
                              64, draft_ir=d)
     assert plan.source_pin.startswith("z-lab/dflash@07ebd93")
     assert [s.step_id for s in plan.steps] == ["draft_block", "d2t", "verify_block",
-                                               "commit_rewind", "hidden_extract"]
+                                               "commit_rewind", "hidden_extract", "t2d"]
     assert plan.k_effective == 15 and plan.block_size == 16
     msgs = {m.direction: m for m in plan.messages}
     assert "E[N]·8·2048" in msgs["T->D"].bytes_per_round_expr
@@ -104,8 +104,13 @@ def test_required_scenario_qwen36_dflash_closed_loop():
     base = m["M01_tpot_baseline"].value
     assert tpot > 0 and base > tpot          # 该假设下投机盈利（解析估算）
     assert m["M04_round_ms"].value == pytest.approx(
-        sum(v.value for v in m["M04_stage_breakdown_ms"].values()), rel=1e-9)
-    # 串行口径：轮墙钟 = 阶段和（V07 解析/事件相等的静态部分）
+        sum(v.value for v in m["M04_stage_breakdown_ms"].values() if v.value is not None),
+        rel=1e-9)
+    for stage in ("commit_rewind", "hidden_extract"):
+        metric = m["M04_stage_breakdown_ms"][stage]
+        assert metric.value is None and metric.reason and metric.support.value == "unknown"
+    assert "下界" in m["M04_round_ms"].reason
+    # 串行下界只累加已计价阶段。
     assert m["M04_round_ms"].value / m["M03_E_N"].value == pytest.approx(tpot, rel=1e-9)
 
 
@@ -115,14 +120,37 @@ def test_run_id_deterministic_and_digest_identity():
     assert a.manifest.run_id == c.manifest.run_id
     sc2 = _dflash_sc(acceptance={"alpha": 0.73})
     b2 = run_v2(sc2)
+    assert b2.metrics["M03_E_N"].value != a.metrics["M03_E_N"].value
     assert b2.manifest.run_id != a.manifest.run_id   # 输入变 → 身份变
 
 
-def test_unknown_acceptance_propagates_to_tpot():
-    b = run_v2(_dflash_sc(acceptance={"kind": "dynamic_k"}))
-    assert b.metrics["M03_E_N"].value is None
-    assert b.metrics["M01_tpot_analytical"].value is None
-    assert b.metrics["M01_tpot_analytical"].reason
+def test_empty_position_alphas_is_rejected_by_pipeline():
+    b = run_v2(_dflash_sc(acceptance={"kind": "position_alphas", "alphas": []})).to_json()
+    assert b["manifest"]["status"] == "failed"
+    assert "alphas" in b["metrics"]["error"]["reason"]
+
+
+@pytest.mark.parametrize(("acceptance", "k"), [
+    ({"kind": "dynamic_k"}, None),
+    ({"kind": "committed_mean", "mean": 2}, 15),
+])
+def test_unknown_acceptance_keeps_known_parts_of_result(acceptance, k):
+    b = run_v2(_dflash_sc(acceptance=acceptance)).to_json()
+    assert b["manifest"]["status"] == "completed"
+    assert b["manifest"]["device_snapshot_digest"].startswith("sha256:")
+    assert b["metrics"]["M03_K"]["value"] == k
+    for key in ("M03_E_N", "M01_tpot_analytical", "M01_tpot_selected",
+                "M04_round_ms", "M04_round_selected"):
+        assert b["metrics"][key]["value"] is None
+        assert b["metrics"][key]["reason"]
+    assert b["execution"]["rounds"][0]["t_round_ms"] is None
+    assert b["execution"]["rounds"][0]["timing_complete"] is False
+    assert b["execution"]["rounds"][0]["reason"]
+    assert "execution" not in b["cost"]["selection"]
+    rank = b["cost"]["memory"]["colocated_ranks"][0]
+    assert rank["inventory"] and rank["peak_complete"] is False
+    assert b["metrics"]["M06_memory_colocated_r0"]["value"] == rank["known_peak_bytes"]
+    assert b["cost"]["row_prices"]
 
 
 def test_v41_structure_gap_blocks_ranking():

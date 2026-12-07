@@ -3,6 +3,7 @@
 这些测试是规范的机械化部分；它们失败 = 合入违反准则，不允许为通过而放宽。
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -162,23 +163,29 @@ def test_g5_no_global_multiplier_in_profile_module():
 # G6 状态文档测试数与实际一致
 # ---------------------------------------------------------------------------
 
-def test_g6_status_doc_test_count_matches_reality():
+def test_g6_status_doc_test_count_matches_reality(request):
     text = STATUS_DOC.read_text(encoding="utf-8")
     # 只认“当前收集数”标记；历史段落的 passed 数字不参与核对。
     m = re.search(r"pytest 收集数[：:]\s*(\d+)", text)
     assert m, "IMPLEMENTATION_STATUS.md 必须写明当前 'pytest 收集数：N'"
     claimed = int(m.group(1))
-    out = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests"],
-        capture_output=True, text=True, cwd=str(ROOT), timeout=300)
-    n = None
-    mm = re.search(r"(\d+) tests? collected", out.stdout)
-    if mm:
-        n = int(mm.group(1))
+    config = request.config
+    filters = ("keyword", "markexpr", "ignore", "ignore_glob", "deselect", "lf", "stepwise")
+    full_suite = (len(config.args) == 1
+                  and (config.invocation_params.dir / config.args[0]).resolve() == ROOT / "tests"
+                  and not any(config.getoption(name, default=False) for name in filters))
+    if full_suite:
+        n = request.session.testscollected
     else:
-        lines = [l for l in out.stdout.splitlines() if ":" in l and l.strip()]
-        n = len(lines)
-    assert n is not None and n > 0, f"pytest 收集失败：{out.stderr[-300:]}"
+        out = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests"],
+            capture_output=True, text=True, cwd=str(ROOT), timeout=300,
+            env={**os.environ, "PYTEST_ADDOPTS": ""})
+        assert out.returncode == 0, out.stderr or out.stdout
+        collected = re.search(r"(\d+) tests? collected", out.stdout)
+        assert collected, f"pytest 收集失败：{out.stdout[-300:]}"
+        n = int(collected.group(1))
+    assert n > 0
     assert claimed == n, \
         f"状态文档声称收集 {claimed} 项，实际收集 {n} 项——文档与实现不一致（G6）"
 
@@ -399,14 +406,37 @@ def test_g11_v41_oa_group_flops_absolute_tp1_2_4_8():
 
 
 def test_g12_qwen36_shared_gate_row_every_moe_layer():
+    """F5：Qwen3.6 每 MoE 层都有 shared_expert_gate 行 + h 权重容量。
+
+    HF pin：modeling_qwen3_5_moe.py:889-899 无条件构造/应用 gate；
+    config 无 shared_expert_gate 键，不能用缺失键推断 False。
+    """
     from simverse.count import build_model_work
+    from simverse.lowering.memory import target_weight_allocations
     from simverse.model_ir import build_catalog
-    m = build_catalog()["models"]["qwen36_35b_a3b"]
-    Q8 = {"dense_w": 8, "expert_w": 8, "act": 8, "kv": 8, "state": 32}
-    rows = build_model_work(m, "decode", 1, 1024, 1, Q8, 1, device_sms=132)
+
+    Q8 = dict(dense_w=8, expert_w=8, act=8, kv=8, state=32)
+    cat = build_catalog()
+    m = cat["models"]["qwen36_35b_a3b"]
+    assert all(l.moe is not None and l.moe.shared_gate for l in m.layers)
+    rows = build_model_work(m, "decode", 1, 1024, 1, Q8, tp=1, device_sms=132)
     gate = [r for r in rows if r.op == "shared_gate"]
     assert len(gate) == 40
-    assert all(r.weight_capacity == 2048 for r in gate)
+    for r in gate:
+        assert r.flops == 2 * 1 * 2048
+        assert r.weight_read == 2048 * 1 and r.weight_capacity == 2048 * 1
+    # 容量：每层 MoE allocation 必须包含 gate 的 h 字节
+    for tp in (1, 8):
+        allocs = {a.alloc_id.split("-L")[-1]: a.bytes
+                  for a in target_weight_allocations(m, Q8, tp)
+                  if "-w-moe-L" in a.alloc_id}
+        inter = 512 // tp
+        router = 2048 * 256 * 1
+        shared = 3 * 2048 * inter * 1
+        gate_b = 2048 * 1
+        experts = 256 * 3 * 2048 * inter * 1
+        assert len(allocs) == 40
+        assert all(v == router + shared + gate_b + experts for v in allocs.values())
 
 
 # ---------------------------------------------------------------------------
@@ -522,13 +552,26 @@ def test_g15_deployment_ranking_blocked_without_forward_and_gpu_evidence():
 
 
 def test_g15_forward_gap_alone_blocks_eligibility():
-    """容量等其他条件都放行时，partial forward 仍必须单独拦住排名。"""
+    """容量等其他条件都放行时，partial forward 仍必须单独拦住排名。
+
+    R10e/R10f 起 _eligibility_issues 走统一规则（experiments.eligibility）：
+    必需检查缺失 = unknown 也拦截。因此本测试把除 forward 外的必需检查
+    补齐为 supported，验证"仅 forward 缺口"独立拦截；缺失拦截行为由
+    tests/test_scan_compare_r10.py 的资格矩阵覆盖。
+    """
     from simverse.contracts.evidence import CapabilityReport
     from simverse.pipeline import _eligibility, _eligibility_issues
 
     cap = CapabilityReport()
+    cap.add("model_structure_complete", "supported", "完备")
+    cap.add("model_config_coverage", "supported", "完备")
     cap.add("model_forward_evidence", "approximated",
             "MTP forward 未核")
+    cap.add("model_cpu_forward", "supported", "cpu-executed")
+    cap.add("model_gpu_measurement", "supported", "model-measured")
+    cap.add("deployment_ranking_evidence", "supported", "齐全")
+    cap.add("parallel_valid", "supported", "TP8/EP1")
+    cap.add("memory_r0", "supported", "feasible；预算 measured")
     assert _eligibility(cap) is False
     assert _eligibility_issues(cap) == ["MTP forward 未核"]
 

@@ -24,8 +24,9 @@ from .lowering import (DeviceBudget, LinkLike, colocated_rank_memory,
 from .methods import build_method_plan, acceptance_summary
 from .methods.plans import UNSUPPORTED
 from .model_ir import build_catalog
+from .model_ir.catalog import PRODUCT_MODELS
 from .validation import code_revision
-from .scenario import ScenarioV2
+from .scenario import ScenarioInputError, ScenarioV2
 
 _PROFILE_EVIDENCE = {
     "h200-qwen3-30b-a3b-tiny-op-v1": "ev-h200-tiny-distill",
@@ -105,7 +106,8 @@ def _device_snapshot(dep) -> dict:
     }
 
 
-def _device_budget(device_id: str, budget_input=None) -> DeviceBudget:
+def _device_budget(device_id: str, budget_input=None, *,
+                   path: str = "$.deployment.budget") -> DeviceBudget:
     """设备预算：标称容量 + 场景预算输入（R03a；缺省 unknown 不套标称）。"""
     d = DEVICES[device_id]
     b = DeviceBudget(device_id, int(d.mem_capacity), None,
@@ -118,7 +120,8 @@ def _device_budget(device_id: str, budget_input=None) -> DeviceBudget:
         b.extra_overhead_bytes = budget_input.extra_overhead_bytes
         b.overhead_source = budget_input.overhead_source
         if b.allocatable_bytes is not None and b.allocatable_bytes > b.nominal_bytes:
-            raise ValueError(
+            raise ScenarioInputError(
+                f"{path}.allocatable_bytes",
                 f"allocatable_bytes {b.allocatable_bytes} > 标称容量 "
                 f"{b.nominal_bytes}（{device_id}）：非法输入")
     return b
@@ -163,7 +166,7 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
     # ---- 模型解析 + 能力检查 ----
     model = cat["models"].get(scenario.model_id)
     if model is None:
-        raise ValueError(f"未知模型 {scenario.model_id}")
+        raise ScenarioInputError("$.model_id", f"未知模型 {scenario.model_id}")
     cap.add("model_registered", "supported", model.id)
     if not model.structure_complete:
         cap.add("model_structure_complete", "unsupported",
@@ -274,7 +277,10 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
     dep = scenario.deployment
     engram_lookup_host = (bool((model.extras or {}).get("engram"))
                           and dep.engram_table_placement == "cpu_offload")
+    timing_gap = None
     if engram_lookup_host:
+        timing_gap = ("仅 GPU 侧解析耗时下界；Engram host 表查找与预取"
+                      "时延未计，不能作为完整 TPOT")
         cap.add("engram_host_lookup_latency", "unknown",
                 "Engram 表在 host pinned memory：UVA 查表时延与预取重叠未实测；"
                 "仅计算 GPU 侧解析耗时下界，不用 GPU HBM 带宽给 host 读计时",
@@ -282,11 +288,16 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
         cap.add("stage_cost_complete", "unknown",
                 "Engram host 查表与预取时延未知；阶段耗时仅为 GPU 侧解析下界",
                 affected_metrics=["M01 TPOT", "M02 加速比", "M04 轮分解"])
+    target_dev = DEVICES[dep.target_device]
+    draft_dev = DEVICES[dep.draft_device]
+    # 仓内 vLLM 源码锚定 CUDA 生产模型。昇腾条件档和历史模型
+    # 保留各自的全量头假设，避免把新 CUDA 几何套到旧计价记录。
+    replicate_full_kv = target_dev.backend != "cuda" or model.id not in PRODUCT_MODELS
     pplan = validate_parallel(model, dep.target_tp, dep.target_ep,
                               draft if (draft is not None
                                         and scenario.method_id == "dflash_v1"
                                         and dep.mode == "colocated")
-                              else None)
+                              else None, replicate_full_kv=replicate_full_kv)
     if scenario.method_id == "mtp" and dep.mode in ("dt_serial",
                                                     "dt_pipeline_sim"):
         return _bundle_error(
@@ -301,10 +312,12 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
         return _bundle_error(scenario, cap, "unsupported_combo",
                              f"TP{dep.target_tp}/EP{dep.target_ep} 非法："
                              f"{pplan.errors[0]}")
+    kv_note = kv_shard_note(model, dep.target_tp, replicate_full_kv=replicate_full_kv)
     cap.add("parallel_valid", "supported",
             f"TP{dep.target_tp}/EP{dep.target_ep}（{pplan.implementation_id}，"
             f"pin {pplan.source_pin[:22]}…）；KV 分片："
-            f"{kv_shard_note(model, dep.target_tp)['strategy']}"
+            f"{kv_note['strategy']}"
+            + (f"（{kv_note['detail']}）" if kv_note.get("detail") and not replicate_full_kv else "")
             + ("；EP 开：routed 整专家按 rank 分置" if pplan.moe_ep_enabled
                else "；EP 关：routed inter/tp 切分"))
     if scenario.method_id == "dflash_v1":
@@ -363,8 +376,6 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
     gemm_dt, ew_dt = dtype_route(quant, quant_recipe)
     gemm_basis = gemm_cost_basis(quant_recipe)
     ew_basis = ew_cost_basis()
-    target_dev = DEVICES[dep.target_device]
-    draft_dev = DEVICES[dep.draft_device]
     B, ctx = scenario.workload.batch, scenario.workload.ctx_tokens
     work: Dict[str, Any] = {}
     cost: Dict[str, Any] = {}
@@ -379,85 +390,47 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
     t_base = stage_total(base_prices)
     # 元数据（compute_dtype/峰值/带宽/cost_basis）直接取自 base_prices 的
     # 同一次计价输出（R27；不另建路由，前端不得自行推导物理参数）
-    roofline_points = _roofline_points(base_rows, base_prices)
     # 通信（R01 按层配方：attn allreduce 恒有；MLP 段 TP allreduce 或 EP all2all）
     col_base = _collectives_cost(model, pplan, B, quant, tp_link,
                                  records=costs, device=target_dev, stage="target_decode")
     t_base += col_base["t_ms"]
     work["target_decode"] = _rows_json(base_rows)
     cost["target_decode"] = {"t_ms": t_base, "collectives": col_base["detail"]}
-    cost["roofline_points"] = roofline_points
-    # 完整逐行计价供透视与 CSV 对账；保留既有 top-40 点以兼容历史证据。
-    cost["row_prices"] = _roofline_points(base_rows, base_prices,
-                                          limit=None, include_zero=True)
+    cost["row_prices"], cost["roofline_points"] = _row_price_views(base_rows, base_prices)
 
-    stage_costs: Dict[str, float] = {}
+    stage_costs: Dict[str, Optional[float]] = {}
+    msg_bytes = {}
+    e_n = 1.0 if scenario.method_id == "baseline" else acc["E_N"]
     if scenario.method_id == "baseline":
         stage_costs["decode"] = t_base
-        e_n = 1.0
-        draft_rows: List = []
-        msg_bytes = {"d2t": 0, "t2d": 0}
+    elif e_n is None:
+        cap.add("acceptance_known", "unsupported",
+                f"E[N] 未知：{acc['reason']}",
+                affected_metrics=["M01 TPOT", "M02 加速比", "M03 E[N]", "M04 轮分解"])
     else:
-        e_n = acc["E_N"]
-        if e_n is None:
-            # 依赖污染按指标传播（plan §4）：保留结构/基线/容量已知部分
-            cap.add("acceptance_known", "unsupported",
-                    f"E[N] 未知：{acc['reason']}",
-                    affected_metrics=["M01 TPOT", "M02 加速比", "M03 E[N]", "M04 轮分解"])
-            memory = _memory_block(
-                model, None, quant, dquant, dep, B, ctx, cap, plan=pplan,
-                mtp_model=(_mtp_mem_model(model)
-                           if scenario.method_id == "mtp"
-                           and (model.extras or {}).get("mtp") else None))
-            from .execute.serial import SerialRound
-            empty = SerialRound("r0", [], 0.0, None, None, acc["reason"])
-            metrics = _build_metrics_null_acceptance(acc, t_base, memory, cap, model)
-            manifest = RunManifest(run_id="", status="completed",
-                                   input_digest=scenario.scenario_digest(),
-                                   model_ir_digest=digest(model.to_json()),
-                                   method_digest=digest(plan.to_json()),
-                                   code_revision=code_revision())
-            manifest.compute_run_id()
-            bundle = ResultBundle(
-                manifest=manifest, scenario_snapshot=scenario.to_json(),
-                model_ref={"id": model.id,
-                           "structure_complete": model.structure_complete,
-                           "config_coverage_complete": model.config_coverage_complete,
-                           "forward_evidence_complete": model.forward_evidence_complete,
-                           "evidence": model.evidence.to_json(),
-                           "gaps": model.gaps,
-                           "source": model.source.to_json()},
-                method_plan=plan.to_json(),
-                work={"target_decode": _rows_json(base_rows)},
-                cost={"target_decode": {"t_ms": t_base}},
-                execution={"rounds": [empty.to_json()], "mode": "serial-analytical"},
-                metrics=metrics, capability=cap.to_json(),
-                evidence_refs=_run_evidence_refs(
-                    model, draft, scenario.method_id, scenario.cost_profile),
-                formula_dict=FR.formulas_json()["formulas"],
-                assumption_dict=_assumptions(scenario, plan))
-            return costs.finish(bundle, plan, {}, None, _roofline_points)
         if scenario.method_id == "dflash_v1":
             # 草稿与 target 同 TP 组（vLLM load_dflash_model pin；dt_serial
             # 独立设备时草稿组 TP1 全量副本——无共享配方，见 memory）
             draft_tp = dep.target_tp if dep.mode == "colocated" else dep.draft_tp
+            d_dev = target_dev if dep.mode == "colocated" else draft_dev
+            draft_full_kv = replicate_full_kv if dep.mode == "colocated" else d_dev.backend != "cuda"
+            draft_model = _draft_as_model(draft)
+            draft_plan = validate_parallel(draft_model, draft_tp, 1,
+                                           replicate_full_kv=draft_full_kv)
+            if not draft_plan.valid:
+                return _bundle_error(scenario, cap, "unsupported_combo",
+                                     "; ".join(draft_plan.errors))
             draft_rows = dflash_round_rows(
                 "draft_block", draft, model.vocab, e_n, ctx, dquant,
                 quant["act"] / 8, tp=draft_tp, batch=B,
-                ctx_kv_path=scenario.draft_ctx_kv_path,
-                block_size=plan.block_size)  # R07a：与 verify/msg 同块（防 16≠5 双口径）
+                ctx_kv_path=scenario.draft_ctx_kv_path, block_size=plan.block_size,
+                replicate_full_kv=draft_plan.replicate_full_kv)
             d_gemm, d_ew = dtype_route(dquant)
-            d_dev = target_dev if dep.mode == "colocated" else draft_dev
             # 草稿无 extras.quant 执行配方（DFlash 为场景计价档）→ 启发档
             d_prices = priced_rows(draft_rows, d_dev, d_gemm, d_ew,
                                   gemm_basis=gemm_cost_basis(None),
                                   ew_basis=ew_cost_basis())
             t_draft = stage_total(d_prices)
-            draft_model = _draft_as_model(draft)
-            draft_plan = validate_parallel(draft_model, draft_tp, 1)
-            if not draft_plan.valid:
-                return _bundle_error(scenario, cap, "unsupported_combo",
-                                     "; ".join(draft_plan.errors))
             col_d = _collectives_cost(draft_model, draft_plan,
                                       B * plan.block_size, dquant, tp_link,
                                       lm_head_tokens=B * (plan.block_size - 1),
@@ -490,10 +463,10 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
                              * draft.hidden * (quant["act"] / 8)),
             }
             stage_costs = {"draft_block": t_draft, "verify_block": t_verify,
-                           "commit_rewind": 0.0, "hidden_extract": 0.0}
+                           "commit_rewind": None, "hidden_extract": None}
             cap.add("stage_cost_complete", "unknown",
                     "DFlash 拒绝采样/KV 回退与 hidden 提取缺独立耗时；"
-                    "时间线以显式 0 占位，仅为已建模阶段下界。R07a 源码核对："
+                    "事件时长保持未知，轮耗时为已计价阶段下界。R07a 源码核对："
                     "两栈 accept/bonus/prepare-inputs 均为 GPU kernel，但计时边界"
                     "不同——vLLM prepare_dflash_inputs 是图外 eager Triton，"
                     "draft sampler 在 draft FULL 图内；SGLang draft sampler "
@@ -524,8 +497,8 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
             from .count.draft import mtp_kv_rewind_row, mtp_layer_model
             from .lowering.sharding import engram_gather
             mtp_model = mtp_layer_model(model)
-            mtp_plan = validate_parallel(mtp_model, dep.target_tp,
-                                         dep.target_ep)
+            mtp_plan = validate_parallel(mtp_model, dep.target_tp, dep.target_ep,
+                                         replicate_full_kv=replicate_full_kv)
             if not mtp_plan.valid:
                 return _bundle_error(scenario, cap, "unsupported_combo",
                                      f"MTP 微头并行组合非法：{mtp_plan.errors[0]}")
@@ -544,7 +517,8 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
                 if j == plan.k_effective - 1:
                     rows_j.append(mtp_kv_rewind_row(stage, plan.k_effective,
                                                     e_n, model, mtp_quant,
-                                                    dep.target_tp))
+                                                    dep.target_tp,
+                                                    replicate_full_kv=replicate_full_kv))
                 # draft_lm_head 读目标物理对象 → 目标档与目标 basis；
                 # 其余草稿行用草稿档（计数与计价同源 dquant，R27 一致性修复）
                 p_j = [priced_row(r, target_dev,
@@ -668,7 +642,7 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
     mtp_mem_model = (_mtp_mem_model(model) if scenario.method_id == "mtp"
                      and (model.extras or {}).get("mtp") else None)
     memory = _memory_block(
-        model, draft if scenario.method_id == "dflash_v1" else None,
+        model, draft if scenario.method_id == "dflash_v1" and e_n is not None else None,
         quant, dquant, dep, B, ctx, cap, plan=pplan,
         block_size=(plan.block_size
                     if scenario.method_id == "dflash_v1" and e_n is not None else 0),
@@ -678,7 +652,8 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
 
     cost["memory"] = memory       # R02a：per-rank 对象清单与判定入册（导出/UI 共用）
 
-    round_obj, simulation = evaluate_execution(plan, stage_costs, e_n, dep)
+    round_obj, simulation = evaluate_execution(
+        plan, stage_costs, e_n, dep, acceptance_reason=acc["reason"], timing_gap=timing_gap)
     if simulation is not None:
         cost["pipeline_sim"] = simulation
         violations = simulation.get("violations", [])
@@ -689,13 +664,11 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
     # ---- 指标 ----
     metrics = _build_metrics(scenario, plan, acc, round_obj, t_base, msg_bytes,
                              base_rows, memory, cap, model, draft)
-    if engram_lookup_host:
-        for key in ("M01_tpot_analytical", "M01_tpot_baseline"):
-            metric = metrics.get(key)
-            if isinstance(metric, Metric) and metric.value is not None:
-                metric.support = Support.APPROXIMATED
-                metric.reason = ("仅 GPU 侧解析耗时下界；Engram host 表查找与预取"
-                                 "时延未计，不能作为完整 TPOT")
+    if timing_gap:
+        baseline_metric = metrics["M01_tpot_baseline"]
+        baseline_metric.support = Support.APPROXIMATED
+        baseline_metric.feasibility = Feasibility.UNKNOWN
+        baseline_metric.reason = "；".join(filter(None, (baseline_metric.reason, timing_gap)))
     # M18 周期/利用率/流水（dt_pipeline_sim；周期≠单请求 TPOT，分列）
     if cost.get("pipeline_sim"):
         ps = cost["pipeline_sim"]
@@ -716,6 +689,14 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
                            scope=Scope(role="system", rank=k),
                            evidence=(Evidence.COUNTED,))
             for k, v in ps["utilization"].items()}
+        if ps.get("timing_complete") is False:
+            partial = [metrics["M18_per_round_throughput_ms"],
+                       *metrics["M18_cohort_period_ms"].values(),
+                       *metrics["M18_utilization"].values()]
+            for metric in partial:
+                metric.support = Support.APPROXIMATED
+                metric.feasibility = Feasibility.UNKNOWN
+                metric.reason = ps["timing_reason"]
         # R27：模式增补说明不再整体重建 Metric——保留既有 support/reason/
         # evidence/formula/assumptions（如 Engram host "Host 成本未计"
         # 下界声明），追加流水口径注记并去重，避免丢字段或堆叠警告。
@@ -766,8 +747,9 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
         cost=cost,
         execution={"rounds": [round_obj.to_json()],
                    "mode": "serial-analytical",
-                   "note": "串行解析档：阶段和=轮墙钟（无重叠）；M3 事件核接入后"
-                           "本值作同假设对照"},
+                   "note": round_obj.reason if not round_obj.timing_complete else (
+                       "串行解析档：阶段和=轮墙钟（无重叠）；M3 事件核接入后"
+                       "本值作同假设对照")},
         metrics=metrics,
         capability=cap.to_json(),
         evidence_refs=_run_evidence_refs(
@@ -775,7 +757,7 @@ def run_v2(scenario: ScenarioV2, catalog: Optional[Dict[str, Any]] = None,
         formula_dict=FR.formulas_json()["formulas"],
         assumption_dict=_assumptions(scenario, plan),
     )
-    return costs.finish(bundle, plan, stage_costs, e_n, _roofline_points)
+    return costs.finish(bundle, plan, stage_costs, e_n, _row_price_views, timing_gap=timing_gap)
 
 
 def _collectives_cost(model, plan, tokens: int, quant: dict, link: LinkLike,
@@ -815,8 +797,7 @@ def _collectives_cost(model, plan, tokens: int, quant: dict, link: LinkLike,
         "total_t_ms": t}}
 
 
-def _roofline_points(rows, prices, limit: Optional[int] = 40,
-                     include_zero: bool = False):
+def _row_price_views(rows, prices):
     """算子 Roofline 坐标与计价元数据（后端算好；前端只画点）。
 
     R27：compute_dtype/peak_tflops/effective_peak_tflops/bandwidth_tb_s/
@@ -825,14 +806,10 @@ def _roofline_points(rows, prices, limit: Optional[int] = 40,
     TFLOP/s 与十进制 TB/s；peak 为设备规格 dense 口径，effective 为本次
     计价采用的峰值（×mfu_cap）。row_id 稳定（stage:layer:op）。
     """
-    pts = []
+    points = []
     for row, price in zip(rows, prices):
-        if not include_zero and row.flops <= 0:
-            continue
         total_bytes = price.get("bytes_exact", 0) + price.get("bytes_expected", 0)
-        if not include_zero and total_bytes <= 0:
-            continue
-        pts.append({
+        point = {
             "row_id": f"{row.stage}:{row.layer}:{row.op}",
             "layer": row.layer, "op": row.op, "stage": row.stage,
             "ai_flop_per_byte": row.flops / total_bytes if total_bytes else 0.0,
@@ -843,12 +820,13 @@ def _roofline_points(rows, prices, limit: Optional[int] = 40,
             "effective_peak_tflops": price.get("effective_peak_tflops"),
             "bandwidth_tb_s": price.get("bandwidth_tb_s"),
             "cost_basis": price.get("cost_basis"),
-        })
+        }
         for key in ("analytic_ms", "cost_source", "record_refs", "fallback_reason"):
             if key in price:
-                pts[-1][key] = price[key]
-    pts.sort(key=lambda x: -x["t_ms"])
-    return pts[:limit] if limit is not None else pts
+                point[key] = price[key]
+        points.append((point, row.flops > 0 and total_bytes > 0))
+    points.sort(key=lambda pair: -pair[0]["t_ms"])
+    return [point for point, _ in points], [point for point, visible in points if visible][:40]
 
 
 def _rows_json(rows):
@@ -868,9 +846,12 @@ def _memory_block(model, draft_ir, quant, dquant, dep, B, ctx, cap,
     （不填 0）→ 峰值不完整 → feasible 判定 unknown（已知下界超标称仍 OOM）。
     """
     from .lowering.memory import (RankMemory, UNKNOWN_RUNTIME_COMPONENTS,
-                                  colocated_rank_memory,
+                                  add_target_allocations, draft_extra_allocations,
                                   kv_allocations, target_weight_allocations)
-    pplan = plan
+    tp = dep.target_tp if plan is None else plan.tp
+    ep = dep.target_ep if plan is None else plan.ep
+    budget = _device_budget(dep.target_device, dep.budget)
+    device_sms = DEVICES[dep.target_device].sm_count
     blocks: Dict[str, Any] = {}
     # R04：Engram 表位置显式输入 + staged_rows 下界按稳态 decode T=B×1 计
     e_place = getattr(dep, "engram_table_placement", "cpu_offload")
@@ -878,62 +859,28 @@ def _memory_block(model, draft_ir, quant, dquant, dep, B, ctx, cap,
     # R20：V4.1 KV 记录配方（显式场景输入，默认 fp8_ds_mla_sm90）
     v41_rec = getattr(dep, "v41_kv_record", "fp8_ds_mla_sm90")
     if dep.mode == "colocated":
-        tp = dep.target_tp if pplan is None else pplan.tp
-        ep = dep.target_ep if pplan is None else pplan.ep
         ranks = []
         for r in range(tp):
             rank_mem = colocated_rank_memory(
-                model, draft_ir, quant, dquant, tp, B, ctx,
-                _device_budget(dep.target_device, dep.budget),
+                model, draft_ir, quant, dquant, tp, B, ctx, budget,
                 ep=ep, rank=r, block_size=block_size, e_produced=e_produced,
                 draft_ctx_kv_path=draft_ctx_kv_path,
                 engram_table_placement=e_place, engram_tokens=e_tokens,
                 v41_kv_record=v41_rec, mtp_model=mtp_model,
-                device_sms=DEVICES[dep.target_device].sm_count)
+                device_sms=device_sms, plan=plan)
             rep = rank_mem.peak_vs_budget()
             rep["inventory"] = rank_mem.inventory()
             ranks.append(rep)
         blocks["colocated_ranks"] = ranks
-        # M06 键沿用 r0；ranks 非均匀（EP 余数）时逐 rank 单列
-        blocks["colocated_r0"] = dict(ranks[0])
-        if any(x["known_peak_bytes"] != ranks[0]["known_peak_bytes"] for x in ranks):
-            for r, rep in enumerate(ranks):
-                blocks[f"colocated_r{r}"] = dict(rep)
         worst = max(ranks, key=lambda x: x["known_peak_bytes"])
         blocks["colocated_worst"] = {"rank_id": worst["rank_id"],
                                      "known_peak_bytes": worst["known_peak_bytes"]}
     else:
-        from .lowering.memory import RankMemory as RM
-        tb = _device_budget(dep.target_device, dep.budget)
-        ep = dep.target_ep if pplan is None else pplan.ep
-        rm = RM("target-r0", dep.target_device, tb)
-        for a in target_weight_allocations(model, quant, dep.target_tp,
-                                           ep=ep, plan=pplan,
-                                           engram_table_placement=e_place):
-            a.consumers = ["target"]
-            rm.add(a)
-        if e_tokens:
-            from .lowering.memory import engram_staged_allocations
-            for a in engram_staged_allocations(
-                    (model.extras or {})["engram"], dep.target_tp, e_tokens):
-                a.consumers = ["target"]
-                rm.add(a)
-        kv_spec = (model.extras or {}).get("kv_spec")
-        if kv_spec and kv_spec.get("family") == "v41_csa2" and e_tokens:
-            from .lowering.memory import (v41_attn_transient_allocations,
-                                          v41_index_buffer_allocations)
-            for a in v41_index_buffer_allocations(kv_spec, e_tokens):
-                a.consumers = ["target"]
-                rm.add(a)
-            for a in v41_attn_transient_allocations(
-                    kv_spec, e_tokens, ctx,
-                    DEVICES[dep.target_device].sm_count):
-                a.consumers = ["target"]
-                rm.add(a)
-        for a in kv_allocations(model, quant, B, ctx, tp=dep.target_tp,
-                                v41_kv_record=v41_rec):
-            a.consumers = ["target"]
-            rm.add(a)
+        rm = RankMemory("target-r0", dep.target_device, budget)
+        add_target_allocations(
+            rm, model, quant, tp, B, ctx, ep=ep, plan=plan,
+            engram_table_placement=e_place, engram_tokens=e_tokens,
+            v41_kv_record=v41_rec, device_sms=device_sms)
         rm.unknown_components = list(UNKNOWN_RUNTIME_COMPONENTS)
         rep = rm.peak_vs_budget()
         rep["inventory"] = rm.inventory()
@@ -941,24 +888,25 @@ def _memory_block(model, draft_ir, quant, dquant, dep, B, ctx, cap,
         if draft_ir is not None and dep.mode in ("dt_serial", "dt_pipeline_sim"):
             # 草稿独立设备 TP1：无共享对象配方（vLLM 配方为同组共享，
             # 独立组需全量 embed/lm_head 副本——服务栈未见证据，如实登记）
-            db = _device_budget(dep.draft_device, dep.draft_budget)
-            drm = RM("draft-r0", dep.draft_device, db)
-            from .lowering.memory import _as_model, draft_extra_allocations
-            dm = _as_model(draft_ir)
-            dq = dict(quant)
-            dq.update(dquant or {})
+            db = _device_budget(dep.draft_device, dep.draft_budget,
+                                path="$.deployment.draft_budget")
+            drm = RankMemory("draft-r0", dep.draft_device, db)
+            dm = _draft_as_model(draft_ir)
+            dq = {**quant, **(dquant or {})}
+            draft_full_kv = DEVICES[dep.draft_device].backend != "cuda"
             for a in target_weight_allocations(dm, dq, dep.draft_tp,
-                                               role="draft"):
+                                               role="draft", replicate_full_kv=draft_full_kv):
                 a.consumers = ["draft"]
                 if "embed" in a.alloc_id or "lm_head" in a.alloc_id:
                     a.live_note += "；独立组无共享配方：按全量副本口径（保守）"
                 drm.add(a)
             for a in draft_extra_allocations(draft_ir, dq, dep.draft_tp,
-                                             ctx_kv_path=draft_ctx_kv_path):
+                                             ctx_kv_path=draft_ctx_kv_path,
+                                             replicate_full_kv=draft_full_kv):
                 a.consumers = ["draft"]
                 drm.add(a)
             for a in kv_allocations(dm, dq, B, ctx, role="draft",
-                                    tp=dep.draft_tp):
+                                    tp=dep.draft_tp, replicate_full_kv=draft_full_kv):
                 a.consumers = ["draft"]
                 drm.add(a)
             drm.unknown_components = list(UNKNOWN_RUNTIME_COMPONENTS)
@@ -967,9 +915,7 @@ def _memory_block(model, draft_ir, quant, dquant, dep, B, ctx, cap,
             blocks["draft_r0"] = rep
     status_key = {"oom": "unsupported", "unknown": "unknown",
                   "feasible": "supported", "feasible-conditional": "approximated"}
-    for rk, blk in list(blocks.items()):
-        if not isinstance(blk, dict) or "status" not in blk:
-            continue
+    for rk, blk in _memory_reports(blocks):
         st = blk["status"]
         detail = (f"{rk} known_peak={blk.get('known_peak_bytes', blk.get('live_bytes'))}B"
                   f"（steady={blk.get('steady_bytes', '?')}）；"
@@ -977,6 +923,17 @@ def _memory_block(model, draft_ir, quant, dquant, dep, B, ctx, cap,
         cap.add(f"memory_{rk}", status_key.get(st, "unknown"), detail,
                 affected_metrics=["M02 加速比", "M06 显存"])
     return blocks
+
+
+def _memory_reports(memory):
+    ranks = memory.get("colocated_ranks")
+    if ranks:
+        # M06 与能力检查沿用 r0；峰值不均匀时披露各 rank。
+        if all(r["known_peak_bytes"] == ranks[0]["known_peak_bytes"] for r in ranks):
+            ranks = ranks[:1]
+        yield from ((f"colocated_r{i}", report) for i, report in enumerate(ranks))
+    else:
+        yield from memory.items()
 
 
 def _draft_as_model(draft_ir):
@@ -1008,22 +965,22 @@ def _build_metrics(scenario, plan, acc, round_obj, t_base, msg_bytes,
     m["M01_tpot_baseline"] = metric_from(
         t_base, "ms", FR.F_ROOFLINE, statistic=Statistic.EXPECTATION, scope=sc,
         evidence=(Evidence.COUNTED,), assumptions=["无投机基线同 B/ctx"])
-    # M02 加速比（与自身基线同 run 配对；资格检查）
-    elig = _eligibility(cap)
+    # M02 加速比（与自身基线同 run 配对；资格检查——统一规则带场景适用域）
     if round_obj.tpot_ms and t_base:
+        eligibility_issues = _eligibility_issues(cap, scenario)
         m["M02_speedup_vs_baseline"] = metric_from(
             t_base / round_obj.tpot_ms, "ratio", FR.F_ROOFLINE,
             statistic=Statistic.EXPECTATION, scope=sc,
             evidence=(Evidence.COUNTED,),
             assumptions=["同 B/ctx/精度/设备；分子分母同为解析估算"],
-        ) if elig else Metric(
+        ) if not eligibility_issues else Metric(
             value=t_base / round_obj.tpot_ms, unit="ratio", scope=sc,
             statistic=Statistic.EXPECTATION,
             support=Support.APPROXIMATED, feasibility=Feasibility.UNKNOWN,
             evidence_refs=[], formula_ref=FR.F_ROOFLINE,
-            reason="不参与排名：" + "; ".join(_eligibility_issues(cap)))
+            reason="不参与排名：" + "; ".join(eligibility_issues))
     else:
-        m["M02_speedup_vs_baseline"] = Metric.unknown("ratio", "TPOT 缺失")
+        m["M02_speedup_vs_baseline"] = Metric.unknown("ratio", round_obj.reason or "TPOT 缺失")
     # M03 每轮产出（baseline：恒 1 精确值）
     if plan.method_id == "baseline":
         m["M03_E_N"] = metric_from(1.0, "tokens/round", "internal",
@@ -1037,9 +994,6 @@ def _build_metrics(scenario, plan, acc, round_obj, t_base, msg_bytes,
                                    statistic=Statistic.EXPECTATION, scope=sc,
                                    evidence=(Evidence.ASSUMED,),
                                    assumptions=["Q8 hypothesis 接受率输入"])
-        m["M03_K"] = metric_from(plan.k_effective or 0, "tokens", "internal",
-                                 statistic=Statistic.EXACT, scope=sc,
-                                 evidence=(Evidence.CONFIG,))
         if acc["P_full"] is not None:
             m["M03_P_full"] = metric_from(acc["P_full"], "probability",
                                           plan.en_formula,
@@ -1047,24 +1001,44 @@ def _build_metrics(scenario, plan, acc, round_obj, t_base, msg_bytes,
                                           evidence=(Evidence.ASSUMED,))
     else:
         m["M03_E_N"] = Metric.unknown("tokens/round", acc["reason"] or "")
+    if plan.method_id != "baseline":
+        if plan.acceptance.kind == "dynamic_k":
+            m["M03_K"] = Metric.unknown("tokens", acc["reason"], scope=sc)
+        else:
+            m["M03_K"] = metric_from(plan.k_effective, "tokens", "internal",
+                                     statistic=Statistic.EXACT, scope=sc,
+                                     evidence=(Evidence.CONFIG,))
     # M04 单轮分解
-    m["M04_round_ms"] = metric_from(round_obj.t_round_ms, "ms", FR.F_ROOFLINE,
-                                    statistic=Statistic.EXPECTATION, scope=sc,
-                                    evidence=(Evidence.COUNTED,))
+    m["M04_round_ms"] = (
+        Metric.unknown("ms", round_obj.reason, scope=sc) if round_obj.t_round_ms is None else
+        metric_from(round_obj.t_round_ms, "ms", FR.F_ROOFLINE,
+                    statistic=Statistic.EXPECTATION, scope=sc, evidence=(Evidence.COUNTED,)))
     m["M04_stage_breakdown_ms"] = {
-        e.stage: metric_from(e.t_ms, "ms", FR.F_ROOFLINE,
-                             statistic=Statistic.EXPECTATION, scope=sc,
-                             evidence=(Evidence.COUNTED,))
+        e.stage: (Metric.unknown("ms", e.reason, scope=sc)
+                  if e.t_ms is None else metric_from(
+                      e.t_ms, "ms", FR.F_ROOFLINE, statistic=Statistic.EXPECTATION,
+                      scope=sc, evidence=(Evidence.COUNTED,)))
         for e in round_obj.events}
+    if not round_obj.timing_complete and round_obj.t_round_ms is not None:
+        for key in ("M01_tpot_analytical", "M04_round_ms"):
+            metric = m[key]
+            if metric.value is not None:
+                metric.support = Support.APPROXIMATED
+                metric.feasibility = Feasibility.UNKNOWN
+                metric.reason = round_obj.reason
+        for event in round_obj.events:
+            if event.t_ms is not None and event.reason:
+                metric = m["M04_stage_breakdown_ms"][event.stage]
+                metric.support = Support.APPROXIMATED
+                metric.feasibility = Feasibility.UNKNOWN
+                metric.reason = event.reason
     # M05 MoE 并集（从账本聚合）
     moe_u = _moe_union_summary(base_rows)
     if moe_u:
         m["M05_moe_union"] = moe_u
     # M06 显存：状态传播（oom→OOM；仅标称/峰值不完整→unknown；
     # 假设预算→feasible 但 support=approximated 且不进实际部署排名）
-    for rk, blk in memory.items():
-        if not isinstance(blk, dict) or "status" not in blk:
-            continue
+    for rk, blk in _memory_reports(memory):
         feas = {"oom": Feasibility.OOM, "unknown": Feasibility.UNKNOWN,
                 "feasible": Feasibility.FEASIBLE,
                 "feasible-conditional": Feasibility.FEASIBLE}[blk["status"]]
@@ -1129,26 +1103,18 @@ def _build_metrics(scenario, plan, acc, round_obj, t_base, msg_bytes,
     return m
 
 
-def _eligibility(cap: CapabilityReport) -> bool:
-    """比较资格：结构完整 + 无 OOM + 容量非 unknown/条件（§7.2；R03b：
-    假设预算（approximated/feasible-conditional）不进实际部署排名）。"""
-    return not _eligibility_issues(cap)
+def _eligibility(cap: CapabilityReport, scenario=None) -> bool:
+    """比较资格：统一走 experiments.eligibility（R10e/R10f；与 compare_runs
+    同一套按场景适用域的规则）。结构完整 + 无 OOM + 容量非 unknown/条件
+    （§7.2；R03b：假设预算（approximated/feasible-conditional）不进实际
+    部署排名）；必需证据缺失保留 unknown 与具体原因。"""
+    return not _eligibility_issues(cap, scenario)
 
 
-def _eligibility_issues(cap: CapabilityReport) -> list[str]:
-    issues = []
-    for cid, chk in cap.checks.items():
-        if cid in ("model_structure_complete", "model_config_coverage",
-                   "model_forward_evidence", "draft_forward_evidence",
-                   "method_recipe_ready", "stage_cost_complete",
-                   "model_cpu_forward", "model_gpu_measurement",
-                   "deployment_ranking_evidence", "ascend_device_recipe") \
-                and chk["status"] != "supported":
-            issues.append(str(chk["reason"]))
-        elif cid.startswith("memory_") and chk["status"] in (
-                "unsupported", "unknown", "approximated"):
-            issues.append(str(chk["reason"]))
-    return issues
+def _eligibility_issues(cap: CapabilityReport, scenario=None) -> list[str]:
+    from .experiments.eligibility import eligibility_issues
+    snapshot = scenario.to_json() if scenario is not None else None
+    return eligibility_issues(cap.checks, snapshot)
 
 
 def _moe_union_summary(rows) -> Optional[Dict[str, Any]]:
@@ -1207,22 +1173,3 @@ def _bundle_error(scenario: ScenarioV2, cap: CapabilityReport, status: str,
         capability=cap.to_json(),
         metrics={"error": Metric.unsupported("none", detail)},
         assumption_dict={"error": status})
-
-
-def _build_metrics_null_acceptance(acc, t_base, memory, cap, model) -> Dict[str, Any]:
-    sc = Scope(role="target", phase="steady-decode", time_basis=TimeBasis.COMMITTED.value)
-    reason = acc["reason"] or "接受分布未知"
-    return {
-        "M01_tpot_analytical": Metric.unknown("ms", reason),
-        "M01_tpot_baseline": metric_from(
-            t_base, "ms", FR.F_ROOFLINE, statistic=Statistic.EXPECTATION, scope=sc,
-            evidence=(Evidence.COUNTED,)),
-        "M02_speedup_vs_baseline": Metric.unknown("ratio", f"TPOT 未知：{reason}"),
-        "M03_E_N": Metric.unknown("tokens/round", reason),
-        "M03_K": metric_from(0, "tokens", "internal", statistic=Statistic.EXACT,
-                             scope=sc, evidence=(Evidence.COUNTED,)),
-        "M07_support_summary": {
-            "capability_checks": {k: v["status"] for k, v in cap.checks.items()},
-            "structure_complete": model.structure_complete,
-            "result_kind": "analytical-estimate"},
-    }

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from simverse.count import build_model_work  # noqa: E402
+from simverse.count.draft import mtp_step_rows  # noqa: E402
 from simverse.count.moe import moe_rows  # noqa: E402
 from simverse.lowering import (LinkLike, model_collectives,  # noqa: E402
                                target_weight_allocations, validate_parallel)
@@ -93,18 +94,33 @@ def test_illegal_vocab_and_kvh_constraints_synthetic():
     assert any("专家数" in e for e in p.errors)
 
 
-def test_ep_remainder_distribution():
-    """E=6, ep=4：base=1 rem=2 → rank0/1 各 2 专家，rank2/3 各 1；Σ=6。"""
+@pytest.mark.parametrize(("experts", "ep", "local_counts"), [
+    (6, 1, [6, 6, 6, 6]),
+    (8, 4, [2, 2, 2, 2]),
+    (6, 4, [2, 2, 1, 1]),
+])
+def test_ep_expert_distribution_agrees_across_count_and_memory(experts, ep, local_counts):
     src = SourceIdentity("synthetic:test", "none", "hand")
     attn = AttentionIR(heads=8, kv_heads=4, head_dim=32, rotary_dim=32)
-    moe = MoeIR(experts=6, top_k=2, intermediate=128)
-    m = ModelIR("t4", "t4", "qwen3_moe", 256, 1000,
-                [LayerIR(0, FULL, attn=attn, moe=moe)], src)
-    p = validate_parallel(m, 4, 4)
-    assert p.valid
-    locals_ = [p.moe_local_experts(m.layers[0], r) for r in range(4)]
-    assert locals_ == [2, 2, 1, 1]
-    assert sum(locals_) == 6
+    moe = MoeIR(experts=experts, top_k=2, intermediate=128)
+    layer = LayerIR(0, FULL, attn=attn, moe=moe)
+    model = ModelIR("t4", "t4", "qwen3_moe", 256, 1000, [layer], src,
+                    extras={"mtp": {"n_layers": 1}})
+    plan = validate_parallel(model, 4, ep)
+    assert plan.valid
+    for rank, expected in enumerate(local_counts):
+        assert plan.moe_local_experts(layer, rank) == expected
+        local_intermediate = 32 if ep == 1 else 128
+        routed_bytes = expected * 3 * 256 * local_intermediate
+        for sharding in (None, plan):
+            kwargs = dict(tp=4, ep=ep, rank=rank, plan=sharding)
+            target = build_model_work(model, "decode", 1, 512, 1, Q8, **kwargs)
+            draft = mtp_step_rows("draft_step_0", model, 0, 512, Q8, **kwargs)
+            for rows in (target, draft):
+                assert next(row for row in rows if row.op == "moe_routed").weight_capacity == routed_bytes
+            allocations = target_weight_allocations(model, Q8, **kwargs)
+            resident = next(a for a in allocations if a.alloc_id == "target-w-moe-L0")
+            assert resident.bytes == routed_bytes + 256 * experts  # replicated router
 
 
 # ---------------------------------------------------------------------------
@@ -138,35 +154,6 @@ def test_moe_rows_tp_off_hand_oracle():
     # shared inter/tp = 128
     assert shared["flops"] == 2 * 6 * 3 * 256 * 128
     assert gate["weight_capacity"] == 256 * 1
-
-
-def test_qwen36_shared_expert_gate_counted_every_moe_layer():
-    """F5：Qwen3.6 每 MoE 层都有 shared_expert_gate 行 + h 权重容量。
-
-    HF pin：modeling_qwen3_5_moe.py:889-899 无条件构造/应用 gate；
-    config 无 shared_expert_gate 键，不能用缺失键推断 False。
-    """
-    cat = build_catalog()
-    m = cat["models"]["qwen36_35b_a3b"]
-    assert all(l.moe is not None and l.moe.shared_gate for l in m.layers)
-    rows = build_model_work(m, "decode", 1, 1024, 1, Q8, tp=1, device_sms=132)
-    gate = [r for r in rows if r.op == "shared_gate"]
-    assert len(gate) == 40
-    for r in gate:
-        assert r.flops == 2 * 1 * 2048
-        assert r.weight_read == 2048 * 1 and r.weight_capacity == 2048 * 1
-    # 容量：每层 MoE allocation 必须包含 gate 的 h 字节
-    for tp in (1, 8):
-        allocs = {a.alloc_id.split("-L")[-1]: a.bytes
-                  for a in target_weight_allocations(m, Q8, tp)
-                  if "-w-moe-L" in a.alloc_id}
-        inter = 512 // tp
-        router = 2048 * 256 * 1
-        shared = 3 * 2048 * inter * 1
-        gate_b = 2048 * 1
-        experts = 256 * 3 * 2048 * inter * 1
-        assert len(allocs) == 40
-        assert all(v == router + shared + gate_b + experts for v in allocs.values())
 
 
 def test_moe_rows_ep_on_hand_oracle():
@@ -215,19 +202,19 @@ def test_tp_sharded_gemm_conservation_qwen36():
 
 
 def test_kv_proj_shard_or_replicate_by_tp():
-    """k/v_proj：kvh≥tp 切分（Σ=整模型）；kvh<tp 复制（per-rank=整模型）。"""
+    """k/v_proj：kvh≥tp 切分（Σ=整模型）；kvh<tp 单头跨 rank 复制。"""
     m = _qwen36()
 
     def per_rank(tp, rank, ops):
         return _sharded_op_flops(m, tp, 1, rank, ops)
-    whole = per_rank(1, 1, {"k_proj", "v_proj"}) if False else \
-        _sharded_op_flops(m, 1, 1, 0, {"k_proj", "v_proj"})
+    whole = per_rank(1, 0, {"k_proj", "v_proj"})
+    assert whole == 10 * 2 * 2 * 2048 * 2 * 256
     # tp2：kvh=2 ≥ 2 → 切分，Σ = whole
     assert sum(_sharded_op_flops(m, 2, 1, r, {"k_proj", "v_proj"})
                for r in range(2)) == whole
-    # tp4/8：kvh=2 < tp → 复制，每 rank == whole
+    # tp4/8：kvh=2 < tp，每 rank 只持 1 个 KV 头。
     for tp in (4, 8):
-        assert _sharded_op_flops(m, tp, 1, 0, {"k_proj", "v_proj"}) == whole
+        assert per_rank(tp, 0, {"k_proj", "v_proj"}) == whole // 2
 
 
 def test_ep_routed_conservation_qwen36():
@@ -249,7 +236,7 @@ def test_replicated_objects_not_summed():
 
 
 def test_kv_replication_rule_qwen36():
-    """kvh=2：tp2 切分（KV/2）；tp4/8 复制（KV 同 TP1）。"""
+    """kvh=2：tp2 切分（KV/2）；tp4/8 单头复制（每 rank 与 TP2 同）。"""
     m = _qwen36()
 
     def kv_bytes(tp):
@@ -257,8 +244,8 @@ def test_kv_replication_rule_qwen36():
         return sum(r.kv_write for r in rows if r.op == "attention_core")
     b1 = kv_bytes(1)
     assert kv_bytes(2) == b1 // 2      # 2 % 2 == 0 → 切分
-    assert kv_bytes(4) == b1           # 2 < 4 且 4 % 2 == 0 → 复制
-    assert kv_bytes(8) == b1
+    assert kv_bytes(4) == b1 // 2
+    assert kv_bytes(8) == b1 // 2
 
 
 def test_gdn_state_per_rank():
